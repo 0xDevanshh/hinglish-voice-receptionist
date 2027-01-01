@@ -1,0 +1,23 @@
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 4rem 1.5rem;
+}
+
+.status::before {
+  content: '';
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-right: 0.5rem;
+  border-radius: 50%;
+  background: #888;
+}
+
+.status.online::before {
+  background: #1a9c4b;
+}
+
+.status.offline::before {
+  background: #d13438;
+}
