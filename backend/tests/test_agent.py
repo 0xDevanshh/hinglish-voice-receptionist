@@ -17,6 +17,7 @@ from app.booking import service
 from app.booking.service import CLINIC_TIMEZONE
 from app.llm.base import LLMRateLimited, LLMReply, LLMTimeout, ToolCall
 from app.models import Appointment, AppointmentStatus, Doctor
+from app.staff import reports
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = pytest.mark.anyio
@@ -276,7 +277,9 @@ async def test_booking_needs_confirmation_and_happens_once(
     assert "book ho gayi hai" in done
     assert await booked_times(sessions) == ["08 10:00"]
 
-    await chat.send("Haan", call("confirm_pending_action"), say("Pehle hi book hai"))
+    assert await chat.send("Haan") == "Ji, aapki appointment book ho chuki hai."
+    # Even if the model tries to confirm again, nothing new is saved.
+    await chat.send("Kya ho gaya?", call("confirm_pending_action"), say("Pehle hi book hai"))
     assert chat.llm.last_result()["error"] == "already_done"
     assert await booked_times(sessions) == ["08 10:00"]
 
@@ -380,6 +383,26 @@ async def test_reschedule_then_cancel(
     assert await booked_times(sessions) == ["09 14:00"]
     assert "cancel ho gayi" in await chat.send("Haan", call("confirm_pending_action"))
     assert await booked_times(sessions) == []
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(("spoken", "source"), [(False, "chat"), (True, "voice")])
+async def test_source_and_history_are_saved(
+    chat: Chat,
+    sessions: async_sessionmaker[AsyncSession],
+    doctor: Doctor,
+    spoken: bool,
+    source: str,
+) -> None:
+    chat.conversation.spoken = spoken
+    await chat.send(DETAILS, prepare(doctor))
+    await chat.send("Haan", call("confirm_pending_action"))
+
+    async with sessions() as session:
+        [appointment] = (await reports.list_appointments(session)).items
+        [event] = (await reports.list_events(session)).items
+    assert appointment.source == source
+    assert (event.actor, event.action, event.staff_user_id) == (source, "booked", None)
 
 
 # A save whose result we could not see

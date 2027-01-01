@@ -46,7 +46,7 @@ from app.booking.errors import (
 from app.booking.service import CLINIC_TIMEZONE
 from app.booking.validation import normalize_name, normalize_phone
 from app.database import DatabaseNotConfigured
-from app.models import Appointment, AppointmentStatus, Doctor, DoctorSchedule
+from app.models import Appointment, AppointmentSource, AppointmentStatus, Doctor, DoctorSchedule
 from app.timing import milliseconds_since, record_database
 
 logger = logging.getLogger(__name__)
@@ -523,7 +523,7 @@ class Toolbox:
 
         try:
             async with asyncio.timeout(SAVE_TIMEOUT_SECONDS), self._open_session() as session:
-                await self._save(session, pending)
+                await self._save(session, pending, _actor(conversation))
         except (SlotUnavailable, AppointmentNotActive) as error:
             # After an unknown result, this can mean that our own earlier save worked.
             if pending.result_unknown and await self._was_saved(pending):
@@ -546,7 +546,9 @@ class Toolbox:
                 return self._report_problem(conversation, pending, sentence)
         return self._complete(conversation, pending)
 
-    async def _save(self, session: AsyncSession, pending: PendingAction) -> Appointment:
+    async def _save(
+        self, session: AsyncSession, pending: PendingAction, by: service.Actor
+    ) -> Appointment:
         now = self._clock()
         if pending.kind == ActionKind.BOOK:
             return await service.book_appointment(
@@ -556,6 +558,7 @@ class Toolbox:
                 patient_name=pending.patient_name,
                 patient_phone=pending.phone,
                 start_time=pending.start_time,
+                by=by,
                 now=now,
             )
         if pending.kind == ActionKind.RESCHEDULE:
@@ -564,10 +567,15 @@ class Toolbox:
                 appointment_id=pending.appointment_id,
                 patient_phone=pending.phone,
                 new_start_time=pending.start_time,
+                by=by,
                 now=now,
             )
         return await service.cancel_appointment(
-            session, appointment_id=pending.appointment_id, patient_phone=pending.phone, now=now
+            session,
+            appointment_id=pending.appointment_id,
+            patient_phone=pending.phone,
+            by=by,
+            now=now,
         )
 
     async def _was_saved(self, pending: PendingAction) -> bool | None:
@@ -593,6 +601,7 @@ class Toolbox:
         conversation.pending = None
         conversation.found = {}  # These details are now out of date.
         conversation.last_completed = pending.kind
+        conversation.completed_at = conversation.patient_messages
         conversation.requested_dates = conversation.offered_dates = frozenset()
         return ToolOutcome(
             {"status": "saved", "action": pending.kind},
@@ -651,6 +660,11 @@ class Toolbox:
             )
             result["doctor_working_hours"] = _describe_hours(hours.get(doctor_id, []))
         return ToolOutcome(result)
+
+
+def _actor(conversation: Conversation) -> service.Actor:
+    spoken = conversation.spoken
+    return service.Actor(AppointmentSource.VOICE if spoken else AppointmentSource.CHAT)
 
 
 def _note_unavailable(conversation: Conversation, day: date) -> None:

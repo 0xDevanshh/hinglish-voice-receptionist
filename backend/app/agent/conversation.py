@@ -55,6 +55,7 @@ class Reply:
     text: str
     asks_about: PendingAction | None = None  # Set when the patient must answer yes or no
     offers: date | None = None  # Another date that the patient may agree to
+    repeats_result: bool = False  # Not needed if the result itself is about to be said again
     must_hear: bool = False  # The result of a save: never skip it
     error: str | None = None  # Set when the model could not answer
 
@@ -67,6 +68,8 @@ class Conversation:
     found: dict[int, FoundAppointment] = field(default_factory=dict)
     pending: PendingAction | None = None
     last_completed: ActionKind | None = None
+    # The patient message number of the last save, or of a repeated "confirm" right after it.
+    completed_at: int = -1
     # The dates the patient asked for or agreed to. An action for any other date needs their
     # agreement first. Empty means that they have not named a date.
     requested_dates: frozenset[date] = frozenset()

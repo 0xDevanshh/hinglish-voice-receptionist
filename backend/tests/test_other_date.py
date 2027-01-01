@@ -159,3 +159,50 @@ async def test_voice_yes_during_the_question_does_not_count(clinic: SimpleNamesp
 
         assert "उपलब्ध नहीं" in phone.speaker.started[-1]  # Asked again
         assert phone.conversation.pending is None
+
+
+async def book(chat: Chat) -> None:
+    await chat.start("book")
+    await chat.send("Kal 10 baje", prepare("book", 8))
+    assert "book ho gayi" in await chat.send("Haan", CONFIRM)
+
+
+async def test_repeated_confirmation_gets_one_short_answer(
+    chat: Chat, clinic: SimpleNamespace
+) -> None:
+    await book(chat)
+
+    # There are no steps for the model, so it is not even asked.
+    for text in ("Confirm kar dijiye", "Haan ji, confirm kar do"):
+        assert await chat.send(text) == "Ji, aapki appointment book ho chuki hai."
+    assert len(clinic.booked) == 1
+
+
+async def test_yes_to_a_later_question_goes_to_the_model(chat: Chat) -> None:
+    await book(chat)
+    await chat.send("Ek aur appointment chahiye", say("Dr. Asha Verma ke saath?"))
+
+    assert await chat.send("Haan ji", say("Kis din?")) == "Kis din?"
+
+
+async def test_promise_is_rewritten_or_removed(chat: Chat) -> None:
+    promise = say("Theek hai. Aapko SMS mil jayega.")
+
+    assert await chat.send("Shukriya", promise, say("Dhanyavaad.")) == "Dhanyavaad."
+    assert await chat.send("Shukriya", promise, promise) == "Theek hai."
+
+
+async def test_voice_second_half_of_a_yes_is_not_answered_twice(clinic: SimpleNamespace) -> None:
+    async with phone_call() as phone:
+        await phone.quiet()
+        await phone.ask(f"मैं आशा, number {PHONE}", say("जी"))
+        await phone.ask("कल 10 बजे", prepare("book", 8))
+        await phone.says("हाँ जी", CONFIRM)
+        await phone.until_playing("बुक हो गई")
+        await phone.says("confirm कर दीजिए")
+        await phone.quiet()
+
+        # The interrupted result is said again, and nothing else.
+        assert "बुक हो गई" in phone.speaker.started[-1]
+        assert not [text for text in phone.speaker.started if "बुक हो चुकी" in text]
+        assert len(clinic.booked) == 1

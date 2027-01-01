@@ -3,6 +3,7 @@ import { ReceptionDesk } from "@/components/reception-desk";
 
 export default function Home() {
   return (
+    <div className="auto-theme bg-white text-zinc-900 scheme-light-dark dark:bg-zinc-950 dark:text-zinc-100">
     <main className="mx-auto flex h-dvh max-w-2xl flex-col gap-3 px-4 py-4 sm:py-8">
       <header className="flex flex-col gap-1">
         <h1 className="text-2xl font-bold sm:text-3xl">
@@ -15,5 +16,6 @@ export default function Home() {
       </p>
       <ReceptionDesk />
     </main>
+    </div>
   );
 }

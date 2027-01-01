@@ -9,7 +9,7 @@ check free slots and to book, reschedule or cancel appointments.
 - LLM: Sarvam `sarvam-105b-conversations`, with our own tool-calling loop (no LangChain)
 - Speech: Sarvam AI, `saaras:v4` for STT and `bulbul:v4-flash` for TTS
 - Database: Neon PostgreSQL (not Docker), SQLAlchemy 2 async, psycopg 3, Alembic
-- Frontend: Next.js (App Router), TypeScript, Tailwind CSS, ESLint, npm
+- Frontend: Next.js (App Router), TypeScript, Tailwind CSS, shadcn/ui, ESLint, npm
 
 FastAPI is the only backend. Do not create Next.js API routes or move backend
 logic into Next.js.
@@ -56,6 +56,21 @@ logic into Next.js.
 - Keep Pipecat's own logs off: they contain what patients say.
 - Never record or save audio. Normal tests use fake speech services. Live calls cost
   money: tell me the estimate and wait for my OK first.
+
+## Staff dashboard
+
+- Login and roles live in `backend/app/staff/`, and the backend checks them on every
+  request. Only `/health`, `/chat`, voice calls and `/auth` may work without a login.
+- `staff` manages appointments. `viewer` sees everything, patient details included, but
+  changes nothing and does not see staff emails.
+- The demo login (`create-demo`) is public, so it must stay a viewer. Only it may skip the
+  password rules.
+- Never ask for, print or log a password. The user runs the account commands.
+- The browser calls `/api/*`, a Next.js rewrite. Requests that change data need the
+  `X-Dashboard-Request` header and an allowed Origin.
+- Every change to an appointment passes `by=` and is saved in `appointment_events` in the
+  same transaction.
+- Never cache dashboard data, and never put a phone number in a URL.
 
 ## Rules
 

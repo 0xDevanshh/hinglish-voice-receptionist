@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import add_booking_api
+from app.api import add_dashboard_api
 from app.chat import close_llm
 from app.chat import router as chat_router
 from app.config import get_settings
@@ -35,7 +35,7 @@ app.add_middleware(
     allow_origins=get_settings().cors_origins,
     allow_methods=["GET", "POST"],
 )
-add_booking_api(app)
+add_dashboard_api(app)
 app.include_router(chat_router)
 app.include_router(voice_router)
 

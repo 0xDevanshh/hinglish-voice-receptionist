@@ -4,10 +4,10 @@ A browser-based AI receptionist for a clinic. Patients speak in Hinglish to
 check free slots and to book, reschedule or cancel appointments.
 
 > **Work in progress.** Patients can talk or type to an AI receptionist that
-> books, reschedules and cancels appointments. There is no login or staff page yet.
+> books, reschedules and cancels appointments. Staff manage them in a dashboard.
 
-> **Do not deploy this publicly.** The API has no login yet, so anyone who can
-> reach it can use it. Use fake patient data only.
+> **Use fake patient data only.** Patients have no login, so anyone who knows a
+> phone number can find, move or cancel its bookings through chat or voice.
 
 ## Stack
 
@@ -16,7 +16,7 @@ check free slots and to book, reschedule or cancel appointments.
 - **AI:** Sarvam `sarvam-105b-conversations`, with a hand-written tool-calling loop
 - **Voice:** Pipecat with WebRTC, Sarvam `saaras:v4` (speech to text) and
   `bulbul:v4-flash` (text to speech)
-- **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS
+- **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS, shadcn/ui
 
 ## Setup on a Mac
 
@@ -55,8 +55,8 @@ uv sync
 uv run uvicorn app.main:app --reload
 ```
 
-Check it at <http://localhost:8000/health>. Try the API at
-<http://localhost:8000/docs>.
+Check it at <http://localhost:8000/health>. The API is
+described at <http://localhost:8000/docs>.
 
 ### Run the frontend
 
@@ -71,25 +71,60 @@ npm run dev
 Open <http://localhost:3000>. The page should say "Backend: online", and you can
 chat with the receptionist or click **Talk to receptionist**. Please use fake names and phone numbers.
 
-The frontend calls `http://localhost:8000` by default. To change that, copy
+Next.js passes API requests to `http://localhost:8000` by default. To change that, copy
 `frontend/.env.example` to `frontend/.env.local` and edit it.
 
-## Booking API
+## Staff dashboard
 
-| Action | Endpoint |
+Staff log in at <http://localhost:3000/login> to see and manage appointments. There
+is no public sign-up. Create users yourself, from `backend/`:
+
+```sh
+uv run python -m app.staff.users create --role staff
+uv run python -m app.staff.users create --role viewer
+uv run python -m app.staff.users reset-password   # also logs the user out everywhere
+uv run python -m app.staff.users create-demo      # the public demo login
+```
+
+| Role | Can do |
 | --- | --- |
-| List doctors | `GET /doctors` |
-| Free slots | `GET /doctors/{doctor_id}/slots?date=YYYY-MM-DD` |
-| Book | `POST /appointments` |
-| Find upcoming appointments by phone | `POST /appointments/lookup` |
-| Reschedule | `POST /appointments/{appointment_id}/reschedule` |
-| Cancel | `POST /appointments/{appointment_id}/cancel` |
+| `staff` | See, book, reschedule and cancel appointments, and search by phone number |
+| `viewer` | See everything, including patient names and phone numbers, but change nothing |
+
+- **The demo login is public.** Its email and password are in
+  `backend/app/staff/accounts.py`, and it is always a viewer. Never create it in a
+  database with real patients.
+- **Login:** passwords are hashed with Argon2. The session is stored in the database
+  and its cookie cannot be read by JavaScript. It ends after 1 hour without use or 8
+  hours in total. Five attempts in 15 minutes block that email for a while.
+- **One address:** the browser calls `/api/*` on the website, and Next.js passes the
+  request on to FastAPI, which checks the login and role every time.
+- **Activity** shows who booked, moved or cancelled an appointment: the voice agent,
+  the chat agent or staff. Viewers do not see which staff member it was.
+- **Automatic refresh** runs every 15 seconds and stops while the tab is hidden.
+- **Production:** set `ENVIRONMENT=production`, so the login cookie needs HTTPS, and
+  add the website's address to `CORS_ORIGINS`.
+
+## API
+
+Every endpoint below needs a login. Patients use only `/chat` and voice calls.
+
+| Action | Endpoint | Role |
+| --- | --- | --- |
+| Overview numbers | `GET /dashboard/summary` | any |
+| Doctors with schedules | `GET /dashboard/doctors` | any |
+| History of changes | `GET /dashboard/activity` | any |
+| List doctors | `GET /doctors` | any |
+| Free slots | `GET /doctors/{doctor_id}/slots?date=YYYY-MM-DD` | any |
+| List appointments | `GET /appointments` | any |
+| Book | `POST /appointments` | staff |
+| Search by phone | `POST /appointments/search` | staff |
+| Reschedule | `POST /appointments/{appointment_id}/reschedule` | staff |
+| Cancel | `POST /appointments/{appointment_id}/cancel` | staff |
 
 - Slots are 30 minutes, and times are returned in Asia/Kolkata.
-- Phone numbers go in the request body, never in the URL. Rescheduling and
-  cancelling need the phone number used for the booking.
-- A `503` means the result is unknown. Look up the patient's appointments before
-  trying again.
+- Phone numbers go in the request body, never in the URL.
+- A `503` means the result is unknown. Check the appointments before trying again.
 
 ## Chat receptionist
 

@@ -8,9 +8,11 @@ from sqlalchemy import URL, delete
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config import get_settings
-from app.database import build_engine
+from app.database import build_engine, get_read_session, get_session
+from app.main import app
 from app.models import Base, Doctor, DoctorSchedule
 from app.redaction import redact
+from app.staff.login_api import get_login_limiter
 from tests.db_safety import UnsafeTestDatabase, make_alembic_config, temporary_schema
 
 
@@ -87,3 +89,18 @@ async def doctor(sessions: async_sessionmaker[AsyncSession]) -> Doctor:
             for start, end in [(time(10), time(12)), (time(14), time(15))]
         )
     return doctor
+
+
+@pytest.fixture
+def api_database(sessions: async_sessionmaker[AsyncSession]) -> Iterator[None]:
+    """Make the API use the test database, and forget earlier login attempts."""
+
+    async def open_test_session() -> AsyncIterator[AsyncSession]:
+        async with sessions() as session:
+            yield session
+
+    get_login_limiter.cache_clear()
+    app.dependency_overrides[get_session] = open_test_session
+    app.dependency_overrides[get_read_session] = open_test_session
+    yield
+    app.dependency_overrides.clear()

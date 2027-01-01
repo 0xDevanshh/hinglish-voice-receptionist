@@ -125,6 +125,48 @@ def says_unavailable(text: str) -> bool:
     return _UNAVAILABLE.search(text) is not None
 
 
+_YES_WORDS = set(
+    """haan haanji han ha ji yes yeah ok okay theek thik hai sahi bilkul sure please pls it
+    confirm confirmed book kar karo kardo karna do dijiye dijie dein de
+    हाँ हां जी ठीक है सही बिल्कुल प्लीज़ प्लीज ओके यस कन्फ़र्म कन्फर्म बुक कर करो दो दीजिए दीजिये दें""".split()
+)
+
+
+def only_agrees(text: str) -> bool:
+    """True for nothing but a yes, such as "haan ji, confirm kar dijiye"."""
+    words = re.findall(r"[a-z\u0900-\u0963]+|\d+", text.lower())
+    return bool(words) and all(word in _YES_WORDS for word in words)
+
+
+# The app sends nothing and calls nobody, so it must not say that it will.
+_PROMISES = re.compile(
+    r"\b(sms|whats ?app|e-?mail|text message|reminder|notification|callback|call ?back)\b"
+    r"|एसएमएस|व्हाट्सएप|ईमेल|रिमाइंडर|कॉल ?बैक|वापस कॉल"
+    r"|\b(will|'ll|shall|going to) (also |soon |then )?(send|text|e-?mail|message|notify|remind"
+    r"|call you|contact you|get back|receive|get (the|a|your|all) (details|message|confirmation))"
+    r"|\b(details?|jaankari|jankari|information|confirmation|message)\b.{0,25}"
+    r"\b(bhej|mil ja|milega|milegi|aa ja|aayega|aayegi)"
+    r"|(details?|जानकारी|information|confirmation|message|मैसेज|संदेश|सूचना).{0,25}"
+    r"(भेज|मिल जा|मिलेगा|मिलेगी|आ जा|आएगा|आएगी)"
+    r"|\b(clinic|doctor|hum|team|staff)\b.{0,25}\b(call|contact|sampark) kar(enge|ega|egi|ungi)"
+    r"|(clinic|doctor|हम|team|staff|मैं).{0,25}(call|contact|कॉल|संपर्क) कर(ेंगे|ेगा|ेगी|ूँगी|ूंगी)",
+    re.IGNORECASE,
+)
+_DENIES = re.compile(r"\b(not|no|don't|cannot|can't|nahi|nahin)\b|नहीं|नही", re.IGNORECASE)
+
+
+def makes_false_promise(text: str) -> bool:
+    """True if a sentence offers something the app cannot do, such as sending an SMS."""
+    return any(
+        _PROMISES.search(sentence) and not _DENIES.search(sentence)
+        for sentence in split_sentences(text)
+    )
+
+
+def split_sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.!?।])\s+", text)
+
+
 _HOLDS_SLOT = re.compile(
     r"\b(fix|note|hold|reserve|block|pakk?a) (kar|ho)\b|\brakh (diya|deti|leti|liya)\b"
     r"|\b(noted|reserved|held|holding|on hold)\b|\b(reserve|hold) (it|this|that|the)\b"
@@ -221,6 +263,21 @@ _SENTENCES: dict[str, dict[Language, str]] = {
         Language.ENGLISH: "Your appointment with {doctor} on {when} is cancelled.",
         Language.HINGLISH: "Aapki {doctor} ke saath {when} wali appointment cancel ho gayi hai.",
         Language.HINDI: "आपकी {doctor} के साथ {when} वाली अपॉइंटमेंट कैंसल हो गई है।",
+    },
+    "already_book": {
+        Language.ENGLISH: "Yes, your appointment is booked.",
+        Language.HINGLISH: "Ji, aapki appointment book ho chuki hai.",
+        Language.HINDI: "जी, आपकी अपॉइंटमेंट बुक हो चुकी है।",
+    },
+    "already_reschedule": {
+        Language.ENGLISH: "Yes, your appointment has been moved.",
+        Language.HINGLISH: "Ji, aapki appointment ka time badal chuka hai.",
+        Language.HINDI: "जी, आपकी अपॉइंटमेंट का समय बदल चुका है।",
+    },
+    "already_cancel": {
+        Language.ENGLISH: "Yes, your appointment is cancelled.",
+        Language.HINGLISH: "Ji, aapki appointment cancel ho chuki hai.",
+        Language.HINDI: "जी, आपकी अपॉइंटमेंट कैंसल हो चुकी है।",
     },
     "not_saved": {
         Language.ENGLISH: "Sorry, there was a technical problem and this is not saved yet. "

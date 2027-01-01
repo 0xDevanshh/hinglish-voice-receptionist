@@ -428,7 +428,7 @@ class VoiceReceptionist(FrameProcessor):
         if repeat and not reply.must_hear:
             first = await self._say(repeat, turn)
             await first.done.wait()
-            if not first.finished:
+            if not first.finished or reply.repeats_result:
                 return
         await self._say(reply, turn)
 

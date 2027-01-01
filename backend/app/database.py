@@ -122,6 +122,11 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+async def get_read_session() -> AsyncIterator[AsyncSession]:
+    async with open_read_session() as session:
+        yield session
+
+
 async def close_engine() -> None:
     """Close pooled connections, if any were opened."""
     if get_engine.cache_info().currsize:

@@ -3,11 +3,14 @@ from datetime import datetime
 import pytest
 
 from app.agent.language import (
+    _SENTENCES,
     Language,
     claims_to_hold_slot,
     clean_for_speech,
     detect_language,
     in_wrong_language,
+    makes_false_promise,
+    only_agrees,
     say_datetime,
 )
 
@@ -83,3 +86,52 @@ def test_not_slot_claims(text: str) -> None:
 )
 def test_wrong_language(text: str, language: Language, wrong: bool) -> None:
     assert in_wrong_language(text, language) is wrong
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Aapko jald hi iski details mil jayengi.",
+        "आपको जल्द ही इसकी जानकारी मिल जाएगी।",
+        "Main aapko SMS bhej dungi.",
+        "You will receive a confirmation message shortly.",
+        "We will call you back soon.",
+        "Clinic aapko call karega.",
+        "मैं आपको reminder भेज दूँगी।",
+    ],
+)
+def test_false_promises(text: str) -> None:
+    assert makes_false_promise(f"Ji. {text}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hum SMS nahi bhejte, lekin aapki appointment save ho gayi hai.",
+        "Apna phone number bataiye.",
+        "Yeh emergency ho sakti hai. Abhi 112 par call kijiye.",
+        "Dr. Asha Verma Monday ko mil sakti hain.",
+        "आपकी अपॉइंटमेंट बुक हो गई है।",
+        "I will book Asha with Dr. Verma on Tuesday.",
+    ],
+)
+def test_normal_replies_are_not_promises(text: str) -> None:
+    assert not makes_false_promise(text)
+
+
+@pytest.mark.parametrize("sentence", _SENTENCES)
+def test_our_own_sentences_promise_nothing(sentence: str) -> None:
+    for text in _SENTENCES[sentence].values():
+        assert not makes_false_promise(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["Haan ji, confirm kar dijiye.", "Confirm कर दीजिए।", "हाँ जी", "OK"]
+)
+def test_only_agrees(text: str) -> None:
+    assert only_agrees(text)
+
+
+@pytest.mark.parametrize("text", ["Haan, 11 baje", "confirm mat karo", "Cancel kar do", "", "?"])
+def test_more_than_agreement(text: str) -> None:
+    assert not only_agrees(text)

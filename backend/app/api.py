@@ -1,13 +1,18 @@
-"""HTTP endpoints for booking. Phone numbers go in request bodies, never in URLs."""
+"""HTTP endpoints for the staff dashboard. Every one needs a login.
+
+Phone numbers go in request bodies, never in URLs, because URLs end up in logs and history.
+Patients do not use these endpoints. They book through the chat and voice agent.
+"""
 
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,10 +25,31 @@ from app.booking.errors import (
     DoctorNotFound,
     SlotUnavailable,
 )
-from app.database import DatabaseNotConfigured, get_session
+from app.booking.service import Actor
+from app.database import DatabaseNotConfigured, get_read_session, get_session
+from app.models import AppointmentSource, AppointmentStatus, StaffUser
+from app.staff import reports
+from app.staff.access import CurrentStaff, CurrentUser
+from app.staff.errors import StaffError
+from app.staff.login_api import handle_staff_error
+from app.staff.login_api import router as login_router
+from app.staff.present import (
+    AppointmentOut,
+    AppointmentPageOut,
+    ClinicDatetime,
+    DoctorOut,
+    DoctorOverviewOut,
+    EventPageOut,
+    SummaryOut,
+    show_appointment,
+    show_doctor,
+    show_doctor_overview,
+    show_event,
+    show_summary,
+)
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(tags=["dashboard"])
 
 # Every other booking error means the request itself is not valid (422).
 ERROR_STATUS: dict[type[BookingError], int] = {
@@ -35,18 +61,9 @@ ERROR_STATUS: dict[type[BookingError], int] = {
 }
 
 Session = Annotated[AsyncSession, Depends(get_session)]
+ReadSession = Annotated[AsyncSession, Depends(get_read_session)]
 DoctorId = Annotated[int, Field(ge=1, le=2_147_483_647)]
-ClinicDatetime = Annotated[
-    datetime, AfterValidator(lambda value: value.astimezone(service.CLINIC_TIMEZONE))
-]
-
-
-class DoctorOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    name: str
-    speciality: str
+PageNumber = Annotated[int, Field(ge=1, le=10_000)]
 
 
 class FreeSlotsOut(BaseModel):
@@ -55,64 +72,136 @@ class FreeSlotsOut(BaseModel):
     slots: list[ClinicDatetime]
 
 
-class AppointmentOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    doctor: DoctorOut
-    patient_name: str
-    start_time: ClinicDatetime
-    status: str
-    created_at: ClinicDatetime
-    updated_at: ClinicDatetime
+class PhoneSearchIn(BaseModel):
+    patient_phone: str = Field(max_length=30)
+    doctor_id: DoctorId | None = None
+    status: AppointmentStatus | None = None
+    page: PageNumber = 1
 
 
-class PatientPhoneIn(BaseModel):
-    patient_phone: str
-
-
-class BookIn(PatientPhoneIn):
+class BookIn(BaseModel):
     doctor_id: DoctorId
-    patient_name: str
+    patient_name: str = Field(max_length=200)
+    patient_phone: str = Field(max_length=30)
     start_time: AwareDatetime
 
 
-class RescheduleIn(PatientPhoneIn):
+class RescheduleIn(BaseModel):
     new_start_time: AwareDatetime
 
 
-@router.get("/doctors", response_model=list[DoctorOut])
-async def list_doctors(session: Session):
-    return await service.list_doctors(session)
+# Any logged-in user. Viewers see patient details too, but cannot change anything.
+
+
+@router.get("/dashboard/summary")
+async def get_summary(user: CurrentUser, session: ReadSession) -> SummaryOut:
+    return show_summary(await reports.get_summary(session), user)
+
+
+@router.get("/dashboard/doctors")
+async def get_doctor_overviews(_: CurrentUser, session: ReadSession) -> list[DoctorOverviewOut]:
+    return [show_doctor_overview(doctor) for doctor in await reports.get_doctors(session)]
+
+
+@router.get("/dashboard/activity")
+async def get_activity(
+    user: CurrentUser, session: ReadSession, page: PageNumber = 1
+) -> EventPageOut:
+    events = await reports.list_events(session, page=page)
+    return EventPageOut(
+        items=[show_event(event, user) for event in events.items],
+        total=events.total,
+        page=page,
+        page_size=reports.PAGE_SIZE,
+    )
+
+
+@router.get("/doctors")
+async def list_doctors(_: CurrentUser, session: ReadSession) -> list[DoctorOut]:
+    return [show_doctor(doctor) for doctor in await service.list_doctors(session)]
 
 
 @router.get("/doctors/{doctor_id}/slots")
-async def get_free_slots(doctor_id: DoctorId, date: date, session: Session) -> FreeSlotsOut:
+async def get_free_slots(
+    _: CurrentUser, doctor_id: DoctorId, date: date, session: ReadSession
+) -> FreeSlotsOut:
     slots = await service.get_free_slots(session, doctor_id, date)
     return FreeSlotsOut(doctor_id=doctor_id, date=date, slots=slots)
 
 
-@router.post("/appointments", status_code=201, response_model=AppointmentOut)
-async def book_appointment(body: BookIn, session: Session):
-    return await service.book_appointment(session, **body.model_dump())
-
-
-@router.post("/appointments/lookup", response_model=list[AppointmentOut])
-async def find_upcoming_appointments(body: PatientPhoneIn, session: Session):
-    return await service.find_upcoming_appointments(session, body.patient_phone)
-
-
-@router.post("/appointments/{appointment_id}/reschedule", response_model=AppointmentOut)
-async def reschedule_appointment(appointment_id: uuid.UUID, body: RescheduleIn, session: Session):
-    return await service.reschedule_appointment(
-        session, appointment_id=appointment_id, **body.model_dump()
+@router.get("/appointments")
+async def list_appointments(
+    user: CurrentUser,
+    session: ReadSession,
+    day: date,
+    doctor_id: Annotated[DoctorId | None, Query()] = None,
+    status: AppointmentStatus | None = None,
+    page: PageNumber = 1,
+) -> AppointmentPageOut:
+    found = await reports.list_appointments(
+        session, day=day, doctor_id=doctor_id, status=status, page=page
     )
+    return _show_page(found, user, page)
 
 
-@router.post("/appointments/{appointment_id}/cancel", response_model=AppointmentOut)
-async def cancel_appointment(appointment_id: uuid.UUID, body: PatientPhoneIn, session: Session):
-    return await service.cancel_appointment(
-        session, appointment_id=appointment_id, **body.model_dump()
+# Staff only
+
+
+@router.post("/appointments/search")
+async def search_by_phone(
+    body: PhoneSearchIn, user: CurrentStaff, session: ReadSession
+) -> AppointmentPageOut:
+    """Staff only, because it is used to manage a patient's appointments."""
+    found = await reports.list_appointments(
+        session,
+        phone=body.patient_phone,
+        doctor_id=body.doctor_id,
+        status=body.status,
+        page=body.page,
+    )
+    return _show_page(found, user, body.page)
+
+
+@router.post("/appointments", status_code=201)
+async def book_appointment(body: BookIn, user: CurrentStaff, session: Session) -> AppointmentOut:
+    appointment = await service.book_appointment(session, **body.model_dump(), by=_actor(user))
+    return show_appointment(appointment, user)
+
+
+@router.post("/appointments/{appointment_id}/reschedule")
+async def reschedule_appointment(
+    appointment_id: uuid.UUID, body: RescheduleIn, user: CurrentStaff, session: Session
+) -> AppointmentOut:
+    appointment = await service.reschedule_appointment(
+        session,
+        appointment_id=appointment_id,
+        patient_phone=None,
+        new_start_time=body.new_start_time,
+        by=_actor(user),
+    )
+    return show_appointment(appointment, user)
+
+
+@router.post("/appointments/{appointment_id}/cancel")
+async def cancel_appointment(
+    appointment_id: uuid.UUID, user: CurrentStaff, session: Session
+) -> AppointmentOut:
+    appointment = await service.cancel_appointment(
+        session, appointment_id=appointment_id, patient_phone=None, by=_actor(user)
+    )
+    return show_appointment(appointment, user)
+
+
+def _actor(user: StaffUser) -> Actor:
+    return Actor(AppointmentSource.STAFF, user.id)
+
+
+def _show_page(found: reports.Page, user: StaffUser, page: int) -> AppointmentPageOut:
+    return AppointmentPageOut(
+        items=[show_appointment(appointment, user) for appointment in found.items],
+        total=found.total,
+        page=page,
+        page_size=reports.PAGE_SIZE,
     )
 
 
@@ -120,6 +209,19 @@ def handle_booking_error(_: Request, error: BookingError) -> JSONResponse:
     return JSONResponse(
         status_code=ERROR_STATUS.get(type(error), 422),
         content={"error": error.code, "message": error.message},
+    )
+
+
+def handle_invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
+    """FastAPI's own answer repeats what was sent, which could include a password or phone."""
+    fields = sorted({str(problem["loc"][-1]) for problem in error.errors()})
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "invalid_request",
+            "message": "Please check the details and try again.",
+            "fields": fields,
+        },
     )
 
 
@@ -137,8 +239,11 @@ def handle_database_error(_: Request, error: Exception) -> JSONResponse:
     )
 
 
-def add_booking_api(app: FastAPI) -> None:
+def add_dashboard_api(app: FastAPI) -> None:
+    app.include_router(login_router)
     app.include_router(router)
+    app.add_exception_handler(StaffError, handle_staff_error)
+    app.add_exception_handler(RequestValidationError, handle_invalid_request)
     app.add_exception_handler(BookingError, handle_booking_error)
     app.add_exception_handler(SQLAlchemyError, handle_database_error)
     app.add_exception_handler(DatabaseNotConfigured, handle_database_error)

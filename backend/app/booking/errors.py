@@ -60,3 +60,8 @@ class InvalidPhoneNumber(BookingError):
 class InvalidPatientName(BookingError):
     code = "invalid_patient_name"
     message = "Please give a patient name of 1 to 100 characters."
+
+
+class SameTime(BookingError):
+    code = "same_time"
+    message = "The appointment is already at this time."

@@ -7,7 +7,6 @@ at a time for each conversation.
 import asyncio
 import json
 import logging
-import re
 import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -22,8 +21,11 @@ from app.agent.language import (
     clean_for_speech,
     detect_language,
     in_wrong_language,
+    makes_false_promise,
+    only_agrees,
     say,
     says_unavailable,
+    split_sentences,
 )
 from app.agent.numbers import write_spoken_digits
 from app.agent.prompt import build_system_prompt
@@ -93,12 +95,26 @@ class Receptionist:
         if sounds_like_emergency(text):
             logger.info("agent outcome=emergency_advice")
             return Reply(say("emergency", conversation.language), must_hear=True)
+        if self._repeats_confirmation(conversation, text):
+            conversation.completed_at = conversation.patient_messages
+            done = say(f"already_{conversation.last_completed}", conversation.language)
+            return Reply(done, repeats_result=True)
         try:
             return await self._think(conversation)
         except LLMError as error:
             logger.warning("llm outcome=%s", error.code)
             sentence = "llm_busy" if isinstance(error, LLMRateLimited) else "llm_unavailable"
             return Reply(say(sentence, conversation.language), error=error.code)
+
+    @staticmethod
+    def _repeats_confirmation(conversation: Conversation, text: str) -> bool:
+        """True for another "haan, confirm kar dijiye" straight after the change was saved."""
+        return (
+            conversation.last_completed is not None
+            and conversation.pending is None
+            and conversation.patient_messages == conversation.completed_at + 1
+            and only_agrees(text)
+        )
 
     def heard(
         self, conversation: Conversation, reply: Reply, spoken_part: str | None = None
@@ -175,9 +191,12 @@ class Receptionist:
                 return Reply(say("not_understood", conversation.language))
             correction = ""
 
-        # If it still claims to hold a slot, keep only the sentences that do not.
-        sentences = re.split(r"(?<=[.!?।])\s+", clean_for_speech(reply.text))
-        text = " ".join(part for part in sentences if not claims_to_hold_slot(part))
+        # If it still claims something untrue, keep only the other sentences.
+        text = " ".join(
+            part
+            for part in split_sentences(clean_for_speech(reply.text))
+            if not claims_to_hold_slot(part) and not makes_false_promise(part)
+        )
         return Reply(text or say("not_understood", conversation.language))
 
     async def _ask_model(self, conversation: Conversation, extra: str = "") -> LLMReply:
@@ -205,6 +224,11 @@ def _find_problem(text: str, conversation: Conversation) -> str | None:
         return (
             "Your draft said that a slot is fixed, noted or held. That is not true before it is "
             "saved. Do not say it; only ask for the next missing detail."
+        )
+    if makes_false_promise(text):
+        return (
+            "Your draft promised something this clinic's system cannot do. It never sends an SMS, "
+            "email, WhatsApp message, reminder or details, and never calls back. Leave that out."
         )
     if asks_to_confirm(text) and conversation.pending is None:
         return (
