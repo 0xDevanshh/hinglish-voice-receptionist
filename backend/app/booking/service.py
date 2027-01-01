@@ -46,6 +46,18 @@ async def list_doctors(session: AsyncSession) -> list[Doctor]:
         return list(doctors)
 
 
+async def get_weekly_hours(session: AsyncSession) -> dict[int, list[DoctorSchedule]]:
+    """Return every doctor's working periods by doctor ID, in weekday and time order."""
+    hours: dict[int, list[DoctorSchedule]] = {}
+    async with session.begin():
+        periods = await session.scalars(
+            select(DoctorSchedule).order_by(DoctorSchedule.weekday, DoctorSchedule.start_time)
+        )
+        for period in periods:
+            hours.setdefault(period.doctor_id, []).append(period)
+    return hours
+
+
 async def get_free_slots(
     session: AsyncSession, doctor_id: int, on_date: date, *, now: datetime | None = None
 ) -> list[datetime]:
@@ -69,6 +81,29 @@ async def get_free_slots(
         return [slot for slot in slots if slot > now and slot not in booked]
 
 
+async def check_slot(
+    session: AsyncSession, doctor_id: int, start_time: datetime, *, now: datetime | None = None
+) -> tuple[Doctor, datetime]:
+    """Check that a slot looks bookable, without booking it. Return it in clinic time.
+
+    Someone else can still take the slot before it is booked.
+    """
+    now = now or datetime.now(UTC)
+    async with session.begin():
+        doctor = await _get_active_doctor(session, doctor_id)
+        start_time = await _validate_start_time(session, doctor_id, start_time, now)
+        taken = await session.scalar(
+            select(Appointment.id).where(
+                Appointment.doctor_id == doctor_id,
+                Appointment.status == AppointmentStatus.BOOKED,
+                Appointment.start_time == start_time,
+            )
+        )
+        if taken:
+            raise SlotUnavailable
+    return doctor, start_time
+
+
 async def book_appointment(
     session: AsyncSession,
     *,
@@ -76,8 +111,10 @@ async def book_appointment(
     patient_name: str,
     patient_phone: str,
     start_time: datetime,
+    appointment_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> Appointment:
+    """Book a slot. Pass your own new appointment_id to be able to check the result later."""
     now = now or datetime.now(UTC)
     name = normalize_name(patient_name)
     phone = normalize_phone(patient_phone)
@@ -86,6 +123,7 @@ async def book_appointment(
             doctor = await _get_active_doctor(session, doctor_id)
             start_time = await _validate_start_time(session, doctor_id, start_time, now)
             appointment = Appointment(
+                id=appointment_id or uuid.uuid4(),
                 doctor=doctor,
                 patient_name=name,
                 patient_phone=phone,
@@ -97,6 +135,18 @@ async def book_appointment(
         _raise_if_slot_taken(error)
         raise
     return appointment
+
+
+async def get_appointment(
+    session: AsyncSession, appointment_id: uuid.UUID, patient_phone: str
+) -> Appointment | None:
+    phone = normalize_phone(patient_phone)
+    async with session.begin():
+        return await session.scalar(
+            select(Appointment).where(
+                Appointment.id == appointment_id, Appointment.patient_phone == phone
+            )
+        )
 
 
 async def find_upcoming_appointments(

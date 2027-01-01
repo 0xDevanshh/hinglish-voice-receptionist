@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { API_URL } from "@/lib/api";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const TIMEOUT_MS = 5000;
 
 type Status = "checking" | "online" | "offline";
@@ -40,7 +40,7 @@ export function BackendStatus() {
   }, []);
 
   return (
-    <p role="status" className="flex items-center gap-2">
+    <p role="status" className="flex items-center gap-2 text-sm">
       <span
         aria-hidden="true"
         className={`size-2.5 rounded-full ${DOT_COLOR[status]}`}

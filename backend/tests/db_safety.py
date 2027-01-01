@@ -1,4 +1,10 @@
-from sqlalchemy import URL
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from alembic.config import Config
+from sqlalchemy import URL, create_engine, pool, text
 
 from app.config import Settings
 from app.database import DatabaseNotConfigured, direct_host, parse_database_url
@@ -24,3 +30,27 @@ def get_safe_test_url(settings: Settings) -> URL:
     if direct_host(test_url.host) == direct_host(dev_url.host):
         raise UnsafeTestDatabase("TEST_DATABASE_URL and DATABASE_URL use the same host")
     return test_url
+
+
+@contextmanager
+def temporary_schema(settings: Settings) -> Iterator[URL]:
+    """Create an empty schema in the test database, and delete it at the end.
+
+    Each run has its own schema, so runs cannot disturb each other.
+    """
+    url = get_safe_test_url(settings)
+    schema = f"test_{uuid.uuid4().hex}"
+    engine = create_engine(url, poolclass=pool.NullPool, hide_parameters=True)
+    with engine.begin() as connection:
+        connection.execute(text(f"CREATE SCHEMA {schema}"))
+    try:
+        yield url.update_query_dict({"options": f"-csearch_path={schema}"})
+    finally:
+        with engine.begin() as connection:
+            connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+def make_alembic_config(url: URL) -> Config:
+    config = Config(Path(__file__).parents[1] / "alembic.ini")
+    config.attributes["database_url"] = url
+    return config

@@ -3,8 +3,8 @@
 A browser-based AI receptionist for a clinic. Patients will speak in Hinglish to
 check free slots and to book, reschedule or cancel appointments.
 
-> **Work in progress.** So far there is a booking API with a database, and a page
-> that shows whether the backend is online. Voice and AI are not built yet.
+> **Work in progress.** So far patients can type to an AI receptionist that books,
+> reschedules and cancels appointments. Voice is not built yet.
 
 > **Do not deploy this publicly.** The API has no login yet, so anyone who can
 > reach it can use it. Use fake patient data only.
@@ -13,6 +13,7 @@ check free slots and to book, reschedule or cancel appointments.
 
 - **Backend:** Python 3.12, uv, FastAPI, SQLAlchemy 2, Alembic
 - **Database:** Neon PostgreSQL
+- **AI:** Sarvam `sarvam-105b-conversations`, with a hand-written tool-calling loop
 - **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS
 - **Planned:** Pipecat, Sarvam AI (speech-to-text and text-to-speech)
 
@@ -27,7 +28,7 @@ cd hinglish-voice-receptionist
 cp .env.example .env
 ```
 
-`SARVAM_API_KEY` can stay empty for now. Never commit `.env`.
+Set `SARVAM_API_KEY` in `.env` to use the chat. Never commit `.env`.
 
 ### Set up the database
 
@@ -66,7 +67,8 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:3000>. The page should say "Backend: online".
+Open <http://localhost:3000>. The page should say "Backend: online", and you can
+chat with the receptionist. Please use fake names and phone numbers.
 
 The frontend calls `http://localhost:8000` by default. To change that, copy
 `frontend/.env.example` to `frontend/.env.local` and edit it.
@@ -87,6 +89,35 @@ The frontend calls `http://localhost:8000` by default. To change that, copy
   cancelling need the phone number used for the booking.
 - A `503` means the result is unknown. Look up the patient's appointments before
   trying again.
+
+## Chat receptionist
+
+`POST /chat` takes a `message` and, after the first reply, the `session_id`.
+
+- **Nothing is saved without a yes.** A "prepare" tool only stores a pending
+  action, and the details are read back. The "confirm" tool fails unless the
+  patient has sent a new message since then. Code enforces this, not the prompt.
+- **Chats are kept in memory.** They are lost when the backend restarts, and they
+  end after 30 minutes without a message. Run only one backend process.
+- **Limits:** 500 characters a message, 50 messages a chat, 500 chats at once,
+  and one message at a time in each chat.
+- **Logs** contain tool names, results and timings, but no messages, names or
+  phone numbers.
+- **Privacy:** messages are sent to Sarvam AI, which keeps workspace data until
+  you set a retention period in its dashboard.
+- **Emergencies:** clear emergency words always get the advice to call 112, even
+  if the model is down. This is a demo and not a medical service.
+
+### Live evaluation
+
+Twelve scripted conversations with the real model. They use fake patients and the
+test database, and they cost money.
+
+```sh
+cd backend
+uv run python -m evals.run          # shows the estimate only
+uv run python -m evals.run --run    # runs them, and stops at Rs 15
+```
 
 ## Checks
 

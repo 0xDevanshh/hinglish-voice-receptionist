@@ -1,18 +1,16 @@
-import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import time
-from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL, create_engine, delete, pool, text
+from sqlalchemy import URL, delete
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config import get_settings
 from app.database import build_engine
 from app.models import Base, Doctor, DoctorSchedule
-from tests.db_safety import UnsafeTestDatabase, get_safe_test_url
+from tests.db_safety import UnsafeTestDatabase, make_alembic_config, temporary_schema
 
 
 @pytest.fixture(scope="session")
@@ -22,29 +20,17 @@ def anyio_backend() -> str:
 
 @pytest.fixture(scope="session")
 def test_url() -> Iterator[URL]:
-    """The only way tests get a database address. Stops everything if it is not safe.
-
-    Each run uses its own temporary, empty schema, so runs cannot disturb each other.
-    """
+    """The only way tests get a database address. Stops everything if it is not safe."""
     try:
-        url = get_safe_test_url(get_settings())
+        with temporary_schema(get_settings()) as url:
+            yield url
     except UnsafeTestDatabase as error:
         pytest.exit(f"Refusing to run database tests: {error}", returncode=1)
-
-    schema = f"test_{uuid.uuid4().hex}"
-    engine = create_engine(url, poolclass=pool.NullPool, hide_parameters=True)
-    with engine.begin() as connection:
-        connection.execute(text(f"CREATE SCHEMA {schema}"))
-    yield url.update_query_dict({"options": f"-csearch_path={schema}"})
-    with engine.begin() as connection:
-        connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
 
 
 @pytest.fixture(scope="session")
 def alembic_config(test_url: URL) -> Config:
-    config = Config(Path(__file__).parents[1] / "alembic.ini")
-    config.attributes["database_url"] = test_url
-    return config
+    return make_alembic_config(test_url)
 
 
 @pytest.fixture(scope="session")

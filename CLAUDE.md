@@ -6,6 +6,7 @@ check free slots and to book, reschedule or cancel appointments.
 ## Stack
 
 - Backend: Python 3.12 with uv, FastAPI, Pipecat (later)
+- LLM: Sarvam `sarvam-105b-conversations`, with our own tool-calling loop (no LangChain)
 - Speech: Sarvam AI for STT and TTS (later)
 - Database: Neon PostgreSQL (not Docker), SQLAlchemy 2 async, psycopg 3, Alembic
 - Frontend: Next.js (App Router), TypeScript, Tailwind CSS, ESLint, npm
@@ -25,6 +26,20 @@ logic into Next.js.
 - A partial unique index prevents double booking. Never automatically retry a
   failed booking.
 - Use fake patient data only.
+
+## Agent
+
+- `backend/app/agent/` must not depend on HTTP, because the voice pipeline will
+  reuse it. LLM providers go behind `backend/app/llm/base.py`.
+- Confirmation is enforced in `agent/tools.py`, not only in the prompt. Only
+  `confirm_pending_action` may change the database.
+- Retry only LLM requests, never a tool that changes data. If a save's result is
+  unknown, check the database first.
+- Code writes the read-back and the success sentences. The model writes the rest.
+- Log only tool names, results and timings. Never log messages.
+- Normal tests use `tests/fake_llm.py` and never call Sarvam.
+- `python -m evals.run --run` costs money: tell me the estimate and wait for my
+  OK first. Never weaken a check just to make it pass.
 
 ## Rules
 

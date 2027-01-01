@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     # Set as a JSON list, e.g. CORS_ORIGINS=["http://localhost:3000"]
     cors_origins: list[str] = ["http://localhost:3000"]
     sarvam_api_key: SecretStr = SecretStr("")
+    sarvam_model: str = "sarvam-105b-conversations"
 
     # Neon connection strings. SecretStr keeps them out of logs and error messages.
     database_url: SecretStr = SecretStr("")

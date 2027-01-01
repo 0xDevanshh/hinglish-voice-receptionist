@@ -1,0 +1,172 @@
+"""Fixed sentences in the patient's language.
+
+Code writes the sentences that must be exactly right: reading back details, and saying
+whether a change was saved. The model writes everything else.
+"""
+
+import re
+from datetime import date, datetime
+from enum import StrEnum
+
+
+class Language(StrEnum):
+    ENGLISH = "english"
+    HINGLISH = "hinglish"
+    HINDI = "hindi"
+
+
+_HINGLISH_WORDS = set(
+    """aap aaj abhi accha achha baje chahiye chahte dopahar haan hai hain ho hoon hu hun
+    ji ka kab kal karna karni kar karo ke ki kitne ko koi kya liye main mai mein mera meri
+    mujhe naam nahi nahin namaste parso raat se shaam subah theek thik wala wali""".split()
+)
+_ENGLISH_WORDS = set(
+    """a am an and are at can cancel could day for from have hello how i is it my need next
+    of on please the this tomorrow want what when which with would you""".split()
+)
+
+
+def detect_language(text: str, previous: Language) -> Language:
+    """Guess the language. Keep the previous one for messages like a name or number."""
+    if re.search(r"[\u0900-\u097F]", text):
+        return Language.HINDI
+    words = re.findall(r"[a-z]+", text.lower())
+    if any(word in _HINGLISH_WORDS for word in words):
+        return Language.HINGLISH
+    if sum(word in _ENGLISH_WORDS for word in words) >= 2:
+        return Language.ENGLISH
+    return previous
+
+
+_HINDI_DAYS = ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"]
+_HINDI_MONTHS = [
+    "जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून",
+    "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर",
+]  # fmt: skip
+
+
+def say_date(value: date) -> str:
+    """The full date in English, for tool results and the calendar the model copies from."""
+    return f"{value:%A}, {value.day} {value:%B %Y}"
+
+
+def say_datetime(value: datetime, language: Language) -> str:
+    """Say a clinic time with its full date, for example in a read-back."""
+    if language == Language.ENGLISH:
+        return f"{say_date(value)} at {value.hour % 12 or 12}:{value:%M %p}"
+
+    clock = f"{value.hour % 12 or 12}" + (f":{value:%M}" if value.minute else "")
+    parts = [(4, "raat", "रात"), (12, "subah", "सुबह"), (16, "dopahar", "दोपहर")]
+    parts += [(20, "shaam", "शाम"), (24, "raat", "रात")]
+    _, hinglish_part, hindi_part = next(part for part in parts if value.hour < part[0])
+    if language == Language.HINDI:
+        day, month = _HINDI_DAYS[value.weekday()], _HINDI_MONTHS[value.month - 1]
+        return f"{day}, {value.day} {month} {value.year} को {hindi_part} {clock} बजे"
+    return f"{say_date(value)} ko {hinglish_part} {clock} baje"
+
+
+def say_phone(phone: str) -> str:
+    return f"{phone[-10:-5]} {phone[-5:]}"
+
+
+_SENTENCES: dict[str, dict[Language, str]] = {
+    "read_back_book": {
+        Language.ENGLISH: "I will book {patient} with {doctor} on {when}. "
+        "The phone number is {phone}. Shall I confirm this?",
+        Language.HINGLISH: "{patient} ke liye {doctor} ke saath {when} appointment rahegi. "
+        "Phone number {phone} hai. Kya main ise confirm kar doon?",
+        Language.HINDI: "{patient} के लिए {doctor} के साथ {when} अपॉइंटमेंट रहेगी। "
+        "फ़ोन नंबर {phone} है। क्या मैं इसे कन्फ़र्म कर दूँ?",
+    },
+    "read_back_reschedule": {
+        Language.ENGLISH: "I will move {patient}'s appointment with {doctor} to {when}. "
+        "Shall I confirm this?",
+        Language.HINGLISH: "{patient} ki {doctor} ke saath appointment badal kar {when} rahegi. "
+        "Kya main ise confirm kar doon?",
+        Language.HINDI: "{patient} की {doctor} के साथ अपॉइंटमेंट बदलकर {when} रहेगी। "
+        "क्या मैं इसे कन्फ़र्म कर दूँ?",
+    },
+    "read_back_cancel": {
+        Language.ENGLISH: "I will cancel {patient}'s appointment with {doctor} on {when}. "
+        "Shall I confirm this?",
+        Language.HINGLISH: "{patient} ki {doctor} ke saath {when} wali appointment cancel hogi. "
+        "Kya main ise confirm kar doon?",
+        Language.HINDI: "{patient} की {doctor} के साथ {when} वाली अपॉइंटमेंट कैंसल होगी। "
+        "क्या मैं इसे कन्फ़र्म कर दूँ?",
+    },
+    "done_book": {
+        Language.ENGLISH: "Your appointment with {doctor} is booked for {when}.",
+        Language.HINGLISH: "Aapki appointment {doctor} ke saath {when} book ho gayi hai.",
+        Language.HINDI: "आपकी अपॉइंटमेंट {doctor} के साथ {when} बुक हो गई है।",
+    },
+    "done_reschedule": {
+        Language.ENGLISH: "Your appointment with {doctor} has been moved to {when}.",
+        Language.HINGLISH: "Aapki {doctor} ke saath appointment ab {when} ho gayi hai.",
+        Language.HINDI: "आपकी {doctor} के साथ अपॉइंटमेंट अब {when} हो गई है।",
+    },
+    "done_cancel": {
+        Language.ENGLISH: "Your appointment with {doctor} on {when} is cancelled.",
+        Language.HINGLISH: "Aapki {doctor} ke saath {when} wali appointment cancel ho gayi hai.",
+        Language.HINDI: "आपकी {doctor} के साथ {when} वाली अपॉइंटमेंट कैंसल हो गई है।",
+    },
+    "not_saved": {
+        Language.ENGLISH: "Sorry, there was a technical problem and this is not saved yet. "
+        "Shall I try again?",
+        Language.HINGLISH: "Maaf kijiye, technical dikkat ki wajah se yeh abhi save nahi hua hai. "
+        "Kya main dobara koshish karoon?",
+        Language.HINDI: "माफ़ कीजिए, तकनीकी दिक्कत की वजह से यह अभी सेव नहीं हुआ है। "
+        "क्या मैं दोबारा कोशिश करूँ?",
+    },
+    "result_unknown": {
+        Language.ENGLISH: "Sorry, there is a technical problem and I cannot tell yet whether "
+        "this was saved. Shall I check again?",
+        Language.HINGLISH: "Maaf kijiye, technical dikkat hai aur main abhi nahi bata sakti ki yeh "
+        "save hua ya nahi. Kya main dobara check karoon?",
+        Language.HINDI: "माफ़ कीजिए, तकनीकी दिक्कत है और मैं अभी नहीं बता सकती कि यह सेव हुआ "
+        "या नहीं। क्या मैं दोबारा देखूँ?",
+    },
+    "emergency": {
+        Language.ENGLISH: "This may be an emergency. Please call 112 or go to the nearest "
+        "hospital right now. If it is not an emergency, tell me and I will help you with an "
+        "appointment.",
+        Language.HINGLISH: "Yeh emergency ho sakti hai. Kripya abhi 112 par call kijiye ya sabse "
+        "paas ke hospital jaiye. Agar emergency nahi hai to bataiye, main appointment mein "
+        "madad karungi.",
+        Language.HINDI: "यह इमरजेंसी हो सकती है। कृपया अभी 112 पर कॉल कीजिए या सबसे पास के "
+        "अस्पताल जाइए। अगर इमरजेंसी नहीं है तो बताइए, मैं अपॉइंटमेंट में मदद करूँगी।",
+    },
+    "not_understood": {
+        Language.ENGLISH: "Sorry, I could not do that. Could you please say it another way?",
+        Language.HINGLISH: "Maaf kijiye, main yeh nahi kar paayi. Kya aap dobara bata sakte hain?",
+        Language.HINDI: "माफ़ कीजिए, मैं यह नहीं कर पाई। क्या आप दोबारा बता सकते हैं?",
+    },
+    "llm_busy": {
+        Language.ENGLISH: "Sorry, I am very busy right now. Please try again in a minute.",
+        Language.HINGLISH: "Maaf kijiye, abhi main thodi busy hoon. Ek minute baad dobara "
+        "koshish kijiye.",
+        Language.HINDI: "माफ़ कीजिए, अभी मैं थोड़ी व्यस्त हूँ। एक मिनट बाद दोबारा कोशिश कीजिए।",
+    },
+    "llm_unavailable": {
+        Language.ENGLISH: "Sorry, I cannot reply right now. Please try again later, or contact "
+        "the clinic directly.",
+        Language.HINGLISH: "Maaf kijiye, abhi main jawab nahi de paa rahi hoon. Thodi der baad "
+        "koshish kijiye, ya seedhe clinic se sampark kijiye.",
+        Language.HINDI: "माफ़ कीजिए, अभी मैं जवाब नहीं दे पा रही हूँ। थोड़ी देर बाद कोशिश कीजिए, "
+        "या सीधे क्लिनिक से संपर्क कीजिए।",
+    },
+}
+
+
+def say(sentence: str, language: Language, **values: str) -> str:
+    return _SENTENCES[sentence][language].format(**values)
+
+
+_EMOJI = re.compile("[\U0001f000-\U0001faff\u2600-\u27bf\ufe0f]")
+
+
+def clean_for_speech(text: str) -> str:
+    """Remove markdown, list markers and emojis, and join everything into one line."""
+    text = _EMOJI.sub("", text)
+    text = re.sub(r"^\s*(?:[-*•#]+|\d+[.)])\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[*`#]|__", "", text)
+    return " ".join(text.split())
