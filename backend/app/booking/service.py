@@ -1,0 +1,233 @@
+"""Booking actions, shared by the HTTP API and (later) the voice agent.
+
+Each function runs in its own transaction, so pass a session that is not already in one.
+Use a new session for each action: a failed action expires objects loaded before it.
+Nothing here retries a failed write: if the connection drops while saving, we cannot know
+whether the booking was saved, and trying again could book twice.
+"""
+
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.booking.errors import (
+    AppointmentNotActive,
+    AppointmentNotFound,
+    DoctorInactive,
+    DoctorNotFound,
+    InvalidSlotTime,
+    OutsideSchedule,
+    PastTime,
+    SlotUnavailable,
+)
+from app.booking.validation import normalize_name, normalize_phone
+from app.models import (
+    BOOKED_SLOT_INDEX,
+    Appointment,
+    AppointmentStatus,
+    Doctor,
+    DoctorSchedule,
+)
+
+CLINIC_TIMEZONE = ZoneInfo("Asia/Kolkata")
+SLOT_LENGTH = timedelta(minutes=30)
+
+
+async def list_doctors(session: AsyncSession) -> list[Doctor]:
+    """Return the doctors who are taking appointments."""
+    async with session.begin():
+        doctors = await session.scalars(
+            select(Doctor).where(Doctor.active).order_by(Doctor.name, Doctor.id)
+        )
+        return list(doctors)
+
+
+async def get_free_slots(
+    session: AsyncSession, doctor_id: int, on_date: date, *, now: datetime | None = None
+) -> list[datetime]:
+    """Return free start times on a clinic (Asia/Kolkata) date, earliest first."""
+    now = now or datetime.now(UTC)
+    async with session.begin():
+        await _get_active_doctor(session, doctor_id)
+        if on_date < now.astimezone(CLINIC_TIMEZONE).date():
+            return []
+
+        slots = await _get_scheduled_slots(session, doctor_id, on_date)
+        booked = set(
+            await session.scalars(
+                select(Appointment.start_time).where(
+                    Appointment.doctor_id == doctor_id,
+                    Appointment.status == AppointmentStatus.BOOKED,
+                    Appointment.start_time.in_(slots),
+                )
+            )
+        )
+        return [slot for slot in slots if slot > now and slot not in booked]
+
+
+async def book_appointment(
+    session: AsyncSession,
+    *,
+    doctor_id: int,
+    patient_name: str,
+    patient_phone: str,
+    start_time: datetime,
+    now: datetime | None = None,
+) -> Appointment:
+    now = now or datetime.now(UTC)
+    name = normalize_name(patient_name)
+    phone = normalize_phone(patient_phone)
+    try:
+        async with session.begin():
+            doctor = await _get_active_doctor(session, doctor_id)
+            start_time = await _validate_start_time(session, doctor_id, start_time, now)
+            appointment = Appointment(
+                doctor=doctor,
+                patient_name=name,
+                patient_phone=phone,
+                start_time=start_time,
+                status=AppointmentStatus.BOOKED,
+            )
+            session.add(appointment)
+    except IntegrityError as error:
+        _raise_if_slot_taken(error)
+        raise
+    return appointment
+
+
+async def find_upcoming_appointments(
+    session: AsyncSession, patient_phone: str, *, now: datetime | None = None
+) -> list[Appointment]:
+    now = now or datetime.now(UTC)
+    phone = normalize_phone(patient_phone)
+    async with session.begin():
+        appointments = await session.scalars(
+            select(Appointment)
+            .where(
+                Appointment.patient_phone == phone,
+                Appointment.status == AppointmentStatus.BOOKED,
+                Appointment.start_time > now,
+            )
+            .order_by(Appointment.start_time)
+        )
+        return list(appointments)
+
+
+async def reschedule_appointment(
+    session: AsyncSession,
+    *,
+    appointment_id: uuid.UUID,
+    patient_phone: str,
+    new_start_time: datetime,
+    now: datetime | None = None,
+) -> Appointment:
+    """Move a booking to another time with the same doctor.
+
+    This changes one row in one transaction, so any failure keeps the old booking.
+    """
+    now = now or datetime.now(UTC)
+    phone = normalize_phone(patient_phone)
+    try:
+        async with session.begin():
+            appointment = await _get_active_appointment(session, appointment_id, phone, now)
+            if not appointment.doctor.active:
+                raise DoctorInactive
+            appointment.start_time = await _validate_start_time(
+                session, appointment.doctor_id, new_start_time, now
+            )
+    except IntegrityError as error:
+        _raise_if_slot_taken(error)
+        raise
+    return appointment
+
+
+async def cancel_appointment(
+    session: AsyncSession,
+    *,
+    appointment_id: uuid.UUID,
+    patient_phone: str,
+    now: datetime | None = None,
+) -> Appointment:
+    now = now or datetime.now(UTC)
+    phone = normalize_phone(patient_phone)
+    async with session.begin():
+        appointment = await _get_active_appointment(session, appointment_id, phone, now)
+        appointment.status = AppointmentStatus.CANCELLED
+    return appointment
+
+
+async def _get_active_doctor(session: AsyncSession, doctor_id: int) -> Doctor:
+    doctor = await session.get(Doctor, doctor_id, populate_existing=True)
+    if doctor is None:
+        raise DoctorNotFound
+    if not doctor.active:
+        raise DoctorInactive
+    return doctor
+
+
+async def _get_active_appointment(
+    session: AsyncSession, appointment_id: uuid.UUID, phone: str, now: datetime
+) -> Appointment:
+    """Find and lock a booking. The phone must match, so an ID alone is not enough."""
+    appointment = await session.scalar(
+        select(Appointment)
+        .where(Appointment.id == appointment_id, Appointment.patient_phone == phone)
+        .with_for_update(of=Appointment)
+        .execution_options(populate_existing=True)
+    )
+    if appointment is None:
+        raise AppointmentNotFound
+    if appointment.status != AppointmentStatus.BOOKED or appointment.start_time <= now:
+        raise AppointmentNotActive
+    return appointment
+
+
+async def _get_scheduled_slots(
+    session: AsyncSession, doctor_id: int, on_date: date
+) -> list[datetime]:
+    periods = await session.scalars(
+        select(DoctorSchedule).where(
+            DoctorSchedule.doctor_id == doctor_id,
+            DoctorSchedule.weekday == on_date.weekday(),
+        )
+    )
+    slots: set[datetime] = set()
+    for period in periods:
+        slot = datetime.combine(on_date, period.start_time, CLINIC_TIMEZONE)
+        end = datetime.combine(on_date, period.end_time, CLINIC_TIMEZONE)
+        while slot + SLOT_LENGTH <= end:
+            slots.add(slot)
+            slot += SLOT_LENGTH
+    return sorted(slots)
+
+
+async def _validate_start_time(
+    session: AsyncSession, doctor_id: int, start_time: datetime, now: datetime
+) -> datetime:
+    """Check a requested time and return it in clinic time.
+
+    This does not check whether the slot is taken. Only the database can do that safely.
+    """
+    if start_time.utcoffset() is None:
+        raise InvalidSlotTime
+    try:
+        local_time = start_time.astimezone(CLINIC_TIMEZONE)
+    except OverflowError:
+        raise InvalidSlotTime from None
+    if local_time.minute % 30 or local_time.second or local_time.microsecond:
+        raise InvalidSlotTime
+    if local_time <= now:
+        raise PastTime
+    if local_time not in await _get_scheduled_slots(session, doctor_id, local_time.date()):
+        raise OutsideSchedule
+    return local_time
+
+
+def _raise_if_slot_taken(error: IntegrityError) -> None:
+    diagnostics = getattr(error.orig, "diag", None)
+    if getattr(diagnostics, "constraint_name", None) == BOOKED_SLOT_INDEX:
+        raise SlotUnavailable from None

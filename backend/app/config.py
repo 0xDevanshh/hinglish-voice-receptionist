@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:3000"]
     sarvam_api_key: SecretStr = SecretStr("")
 
+    # Neon connection strings. SecretStr keeps them out of logs and error messages.
+    database_url: SecretStr = SecretStr("")
+    test_database_url: SecretStr = SecretStr("")
+
 
 @lru_cache
 def get_settings() -> Settings:

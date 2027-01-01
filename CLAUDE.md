@@ -7,11 +7,24 @@ check free slots and to book, reschedule or cancel appointments.
 
 - Backend: Python 3.12 with uv, FastAPI, Pipecat (later)
 - Speech: Sarvam AI for STT and TTS (later)
-- Database: PostgreSQL via Docker (later)
+- Database: Neon PostgreSQL (not Docker), SQLAlchemy 2 async, psycopg 3, Alembic
 - Frontend: Next.js (App Router), TypeScript, Tailwind CSS, ESLint, npm
 
 FastAPI is the only backend. Do not create Next.js API routes or move backend
 logic into Next.js.
+
+## Database and booking
+
+- Neon branches: main for development (`DATABASE_URL`), `test` for automated
+  tests (`TEST_DATABASE_URL`).
+- Only the test database may be cleared. Never reset, drop or downgrade anything
+  in the development database.
+- Never print, log or commit connection strings, patient names or phone numbers.
+- Booking rules live in `backend/app/booking/service.py`. API routes and the
+  voice agent must call these functions, not write their own queries.
+- A partial unique index prevents double booking. Never automatically retry a
+  failed booking.
+- Use fake patient data only.
 
 ## Rules
 
