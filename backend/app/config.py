@@ -12,8 +12,8 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore")
 
-    # Set as a JSON list, e.g. CORS_ORIGINS=["http://localhost:5173"]
-    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    # Set as a JSON list, e.g. CORS_ORIGINS=["http://localhost:3000"]
+    cors_origins: list[str] = ["http://localhost:3000"]
     sarvam_api_key: SecretStr = SecretStr("")
 
 

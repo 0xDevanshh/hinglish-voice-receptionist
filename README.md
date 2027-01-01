@@ -10,7 +10,7 @@ check free slots and to book, reschedule or cancel appointments.
 ## Stack
 
 - **Backend:** Python 3.12, uv, FastAPI
-- **Frontend:** React, TypeScript, Vite
+- **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS
 - **Planned:** Pipecat, Sarvam AI (speech-to-text and text-to-speech), PostgreSQL
 
 ## Setup on a Mac
@@ -46,7 +46,10 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:5173>. The page should say "Backend is online".
+Open <http://localhost:3000>. The page should say "Backend: online".
+
+The frontend calls `http://localhost:8000` by default. To change that, copy
+`frontend/.env.example` to `frontend/.env.local` and edit it.
 
 ## Checks
 

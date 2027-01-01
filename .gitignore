@@ -19,7 +19,8 @@ htmlcov/
 
 # Node
 node_modules/
-dist/
+.next/
+out/
 *.tsbuildinfo
 npm-debug.log*
 

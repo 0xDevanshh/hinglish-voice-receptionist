@@ -8,7 +8,10 @@ check free slots and to book, reschedule or cancel appointments.
 - Backend: Python 3.12 with uv, FastAPI, Pipecat (later)
 - Speech: Sarvam AI for STT and TTS (later)
 - Database: PostgreSQL via Docker (later)
-- Frontend: React + TypeScript + Vite
+- Frontend: Next.js (App Router), TypeScript, Tailwind CSS, ESLint, npm
+
+FastAPI is the only backend. Do not create Next.js API routes or move backend
+logic into Next.js.
 
 ## Rules
 
