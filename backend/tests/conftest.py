@@ -10,7 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.config import get_settings
 from app.database import build_engine
 from app.models import Base, Doctor, DoctorSchedule
+from app.redaction import redact
 from tests.db_safety import UnsafeTestDatabase, make_alembic_config, temporary_schema
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport() -> Iterator[None]:
+    """A failed test must not print connection details."""
+    report = yield
+    if report.longrepr and (safe := redact(str(report.longrepr))) != str(report.longrepr):
+        report.longrepr = safe
+    report.sections = [(name, redact(text)) for name, text in report.sections]
+    return report
 
 
 @pytest.fixture(scope="session")

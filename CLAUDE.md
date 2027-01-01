@@ -5,9 +5,9 @@ check free slots and to book, reschedule or cancel appointments.
 
 ## Stack
 
-- Backend: Python 3.12 with uv, FastAPI, Pipecat (later)
+- Backend: Python 3.12 with uv, FastAPI, Pipecat
 - LLM: Sarvam `sarvam-105b-conversations`, with our own tool-calling loop (no LangChain)
-- Speech: Sarvam AI for STT and TTS (later)
+- Speech: Sarvam AI, `saaras:v4` for STT and `bulbul:v4-flash` for TTS
 - Database: Neon PostgreSQL (not Docker), SQLAlchemy 2 async, psycopg 3, Alembic
 - Frontend: Next.js (App Router), TypeScript, Tailwind CSS, ESLint, npm
 
@@ -36,10 +36,26 @@ logic into Next.js.
 - Retry only LLM requests, never a tool that changes data. If a save's result is
   unknown, check the database first.
 - Code writes the read-back and the success sentences. The model writes the rest.
+- An action for a date the patient did not ask for needs their agreement first. This
+  is enforced in `agent/tools.py` too.
 - Log only tool names, results and timings. Never log messages.
+- Every program and script must call `install()` from `app/redaction.py`, or pipe its
+  output through `python -m app.redaction`.
 - Normal tests use `tests/fake_llm.py` and never call Sarvam.
 - `python -m evals.run --run` costs money: tell me the estimate and wait for my
   OK first. Never weaken a check just to make it pass.
+
+## Voice
+
+- `backend/app/voice/` is an adapter around the agent. Booking and confirmation rules
+  stay in `agent/`. Do not use Pipecat's own LLM service.
+- History contains only what the patient heard. A read-back counts only after it has
+  finished playing, and a save is never cancelled halfway.
+- While patient words are held, a turn timer must be running. Otherwise the call gets
+  stuck.
+- Keep Pipecat's own logs off: they contain what patients say.
+- Never record or save audio. Normal tests use fake speech services. Live calls cost
+  money: tell me the estimate and wait for my OK first.
 
 ## Rules
 

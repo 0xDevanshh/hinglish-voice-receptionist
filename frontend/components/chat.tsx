@@ -1,6 +1,7 @@
 "use client";
 
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { Bubble, type Speaker } from "@/components/bubble";
 import { API_URL } from "@/lib/api";
 
 const MAX_LENGTH = 500;
@@ -10,7 +11,7 @@ const GREETING =
 const CONNECTION_ERROR =
   "We could not reach the receptionist, so your last message may or may not have been handled. Please ask about your appointment before trying to book again.";
 
-type Message = { id: number; from: "patient" | "receptionist"; text: string };
+type Message = { id: number; from: Speaker; text: string };
 
 export function Chat() {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -147,21 +148,5 @@ export function Chat() {
         New chat
       </button>
     </section>
-  );
-}
-
-function Bubble({ from, text }: Omit<Message, "id">) {
-  const isPatient = from === "patient";
-  return (
-    <p
-      className={`max-w-[85%] rounded-2xl px-4 py-2 break-words whitespace-pre-wrap ${
-        isPatient
-          ? "self-end bg-teal-800 text-white"
-          : "self-start bg-zinc-100 dark:bg-zinc-800"
-      }`}
-    >
-      <span className="sr-only">{isPatient ? "You: " : "Receptionist: "}</span>
-      {text}
-    </p>
   );
 }

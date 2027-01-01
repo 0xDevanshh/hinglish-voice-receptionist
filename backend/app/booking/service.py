@@ -7,10 +7,11 @@ whether the booking was saved, and trying again could book twice.
 """
 
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,11 +65,11 @@ async def get_free_slots(
     """Return free start times on a clinic (Asia/Kolkata) date, earliest first."""
     now = now or datetime.now(UTC)
     async with session.begin():
-        await _get_active_doctor(session, doctor_id)
+        _, periods = await _get_doctor_and_periods(session, doctor_id, on_date)
         if on_date < now.astimezone(CLINIC_TIMEZONE).date():
             return []
 
-        slots = await _get_scheduled_slots(session, doctor_id, on_date)
+        slots = _slots_in(periods, on_date)
         booked = set(
             await session.scalars(
                 select(Appointment.start_time).where(
@@ -90,8 +91,9 @@ async def check_slot(
     """
     now = now or datetime.now(UTC)
     async with session.begin():
-        doctor = await _get_active_doctor(session, doctor_id)
-        start_time = await _validate_start_time(session, doctor_id, start_time, now)
+        local_date = _check_clock_time(start_time, now).date()
+        doctor, periods = await _get_doctor_and_periods(session, doctor_id, local_date)
+        start_time = _check_start_time(start_time, now, _slots_in(periods, local_date))
         taken = await session.scalar(
             select(Appointment.id).where(
                 Appointment.doctor_id == doctor_id,
@@ -236,15 +238,32 @@ async def _get_active_appointment(
     return appointment
 
 
-async def _get_scheduled_slots(
+async def _get_doctor_and_periods(
     session: AsyncSession, doctor_id: int, on_date: date
-) -> list[datetime]:
-    periods = await session.scalars(
-        select(DoctorSchedule).where(
-            DoctorSchedule.doctor_id == doctor_id,
-            DoctorSchedule.weekday == on_date.weekday(),
+) -> tuple[Doctor, list[DoctorSchedule]]:
+    """Get an active doctor and the day's working periods in one trip to the database."""
+    rows = await session.execute(
+        select(Doctor, DoctorSchedule)
+        .outerjoin(
+            DoctorSchedule,
+            and_(
+                DoctorSchedule.doctor_id == Doctor.id,
+                DoctorSchedule.weekday == on_date.weekday(),
+            ),
         )
+        .where(Doctor.id == doctor_id)
+        .execution_options(populate_existing=True)
     )
+    found = rows.all()
+    if not found:
+        raise DoctorNotFound
+    doctor = found[0][0]
+    if not doctor.active:
+        raise DoctorInactive
+    return doctor, [period for _, period in found if period is not None]
+
+
+def _slots_in(periods: Iterable[DoctorSchedule], on_date: date) -> list[datetime]:
     slots: set[datetime] = set()
     for period in periods:
         slot = datetime.combine(on_date, period.start_time, CLINIC_TIMEZONE)
@@ -262,6 +281,25 @@ async def _validate_start_time(
 
     This does not check whether the slot is taken. Only the database can do that safely.
     """
+    local_time = _check_clock_time(start_time, now)
+    periods = await session.scalars(
+        select(DoctorSchedule).where(
+            DoctorSchedule.doctor_id == doctor_id,
+            DoctorSchedule.weekday == local_time.weekday(),
+        )
+    )
+    return _check_start_time(start_time, now, _slots_in(periods, local_time.date()))
+
+
+def _check_start_time(start_time: datetime, now: datetime, slots: list[datetime]) -> datetime:
+    local_time = _check_clock_time(start_time, now)
+    if local_time not in slots:
+        raise OutsideSchedule
+    return local_time
+
+
+def _check_clock_time(start_time: datetime, now: datetime) -> datetime:
+    """Check everything that does not need the database, and convert to clinic time."""
     if start_time.utcoffset() is None:
         raise InvalidSlotTime
     try:
@@ -272,8 +310,6 @@ async def _validate_start_time(
         raise InvalidSlotTime
     if local_time <= now:
         raise PastTime
-    if local_time not in await _get_scheduled_slots(session, doctor_id, local_time.date()):
-        raise OutsideSchedule
     return local_time
 
 

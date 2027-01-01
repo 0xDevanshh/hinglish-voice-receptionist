@@ -17,8 +17,23 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.conversation import ActionKind, Conversation, FoundAppointment, PendingAction
-from app.agent.language import Language, say, say_date, say_datetime, say_phone
+from app.agent.conversation import (
+    ActionKind,
+    Conversation,
+    FoundAppointment,
+    PendingAction,
+    Reply,
+)
+from app.agent.language import (
+    Language,
+    plain_doctor_name,
+    refuses,
+    say,
+    say_date,
+    say_datetime,
+    say_day,
+    say_phone,
+)
 from app.booking import service
 from app.booking.errors import (
     AppointmentNotActive,
@@ -31,23 +46,28 @@ from app.booking.errors import (
 from app.booking.service import CLINIC_TIMEZONE
 from app.booking.validation import normalize_name, normalize_phone
 from app.database import DatabaseNotConfigured
-from app.models import Appointment, AppointmentStatus
+from app.models import Appointment, AppointmentStatus, Doctor, DoctorSchedule
+from app.timing import milliseconds_since, record_database
 
 logger = logging.getLogger(__name__)
 
 MAX_SLOTS = 3
 MAX_APPOINTMENTS = 5
-DATABASE_TIMEOUT_SECONDS = 30
+LOOKUP_TIMEOUT_SECONDS = 6
+LOOKUP_ATTEMPTS = 2
+SAVE_TIMEOUT_SECONDS = 10
+DOCTORS_CACHE_SECONDS = 60
 DATABASE_ERRORS = (SQLAlchemyError, DatabaseNotConfigured, OSError, TimeoutError)
 
 SessionFactory = Callable[[], AsyncSession]
+Clinic = tuple[list[Doctor], dict[int, list[DoctorSchedule]]]
 Result = dict[str, Any]
 
 
 @dataclass(frozen=True)
 class ToolOutcome:
     result: Result  # For the model
-    reply: str | None = None  # If set, code answers the patient and the turn ends
+    reply: Reply | None = None  # If set, code answers the patient and the turn ends
 
 
 # Arguments. Pydantic both describes them to the model and validates what it sends.
@@ -98,9 +118,18 @@ class PrepareCancellationArgs(NoArgs):
 
 
 class Toolbox:
-    def __init__(self, open_session: SessionFactory, clock: Callable[[], datetime]) -> None:
+    def __init__(
+        self,
+        open_session: SessionFactory,
+        clock: Callable[[], datetime],
+        open_read_session: SessionFactory | None = None,
+    ) -> None:
         self._open_session = open_session
+        self._open_read_session = open_read_session or open_session
         self._clock = clock
+        self._clinic: Clinic | None = None
+        self._clinic_loaded_at = 0.0
+        self._saves: set[asyncio.Task[ToolOutcome]] = set()
         self._tools: dict[
             str, tuple[type[NoArgs], str, Callable[[Conversation, Any], Awaitable[ToolOutcome]]]
         ] = {
@@ -170,7 +199,9 @@ class Toolbox:
         args_type, _, handler = self._tools[name]
         started = time.perf_counter()
         try:
-            outcome = await handler(conversation, args_type.model_validate_json(arguments or "{}"))
+            with record_database() as database:
+                args = args_type.model_validate_json(arguments or "{}")
+                outcome = await handler(conversation, args)
         except ValidationError as error:
             fields = sorted({str(e["loc"][0]) if e["loc"] else "arguments" for e in error.errors()})
             outcome = ToolOutcome({"error": "invalid_arguments", "fields": fields})
@@ -182,25 +213,60 @@ class Toolbox:
             )
         # Never log arguments or results: they can contain names and phone numbers.
         logger.info(
-            "tool=%s outcome=%s ms=%d",
+            "tool=%s outcome=%s ms=%d %s",
             name,
             outcome.result.get("error", "ok"),
-            (time.perf_counter() - started) * 1000,
+            milliseconds_since(started),
+            database,
         )
         return outcome
 
+    async def finish_saves(self) -> None:
+        """Wait for saves that are still running, for example before the server stops."""
+        if self._saves:
+            await asyncio.wait(self._saves)
+
     # Looking things up
 
+    async def _look_up[T](self, read: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        """Read from the database, trying once more after a connection problem.
+
+        Only for lookups. Repeating a save like this could book twice.
+        """
+        attempt = 1
+        while True:
+            try:
+                async with (
+                    asyncio.timeout(LOOKUP_TIMEOUT_SECONDS),
+                    self._open_read_session() as session,
+                ):
+                    return await read(session)
+            except DATABASE_ERRORS as error:
+                logger.warning("lookup attempt=%d error=%s", attempt, type(error).__name__)
+                if attempt == LOOKUP_ATTEMPTS:
+                    raise
+                attempt += 1
+
+    async def load_clinic(self) -> Clinic:
+        """Doctors and working hours, which rarely change, so they are kept for a minute."""
+        if self._clinic and time.monotonic() - self._clinic_loaded_at < DOCTORS_CACHE_SECONDS:
+            return self._clinic
+
+        async def read(session: AsyncSession) -> Clinic:
+            return await service.list_doctors(session), await service.get_weekly_hours(session)
+
+        self._clinic = await self._look_up(read)
+        self._clinic_loaded_at = time.monotonic()
+        return self._clinic
+
     async def _list_doctors(self, _: Conversation, __: NoArgs) -> ToolOutcome:
-        async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-            doctors = await service.list_doctors(session)
-            hours = await service.get_weekly_hours(session)
+        doctors, hours = await self.load_clinic()
         return ToolOutcome(
             {
                 "doctors": [
                     {
                         "doctor_id": doctor.id,
-                        "name": doctor.name,
+                        "name": plain_doctor_name(doctor.name),
                         "speciality": doctor.speciality,
                         "working_hours": _describe_hours(hours.get(doctor.id, [])),
                         "next_working_dates_after_today": _next_working_dates(
@@ -214,11 +280,12 @@ class Toolbox:
             }
         )
 
-    async def _get_free_slots(self, _: Conversation, args: FreeSlotsArgs) -> ToolOutcome:
-        async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-            slots = await service.get_free_slots(
+    async def _get_free_slots(self, conversation: Conversation, args: FreeSlotsArgs) -> ToolOutcome:
+        slots = await self._look_up(
+            lambda session: service.get_free_slots(
                 session, args.doctor_id, args.date, now=self._clock()
             )
+        )
         matching = [
             slot
             for slot in slots
@@ -238,11 +305,15 @@ class Toolbox:
         result["some_free_slots"] = [f"{slot:%H:%M}" for slot in sorted(matching[:MAX_SLOTS])]
         if len(matching) > MAX_SLOTS:
             result["note"] = "There are more free slots. Other times may be free too."
-        if not matching:
+        if not slots:
+            _note_unavailable(conversation, args.date)
+            result["note"] = (
+                "The doctor is closed or full on this date; see working_hours in list_doctors. "
+                "First tell the patient that, and ask if another date is fine."
+            )
+        elif not matching:
             result["note"] = (
                 "No free slots in this part of the day, but there are others on this date."
-                if slots
-                else "No free slots on this date. See working_hours in list_doctors."
             )
         return ToolOutcome(result)
 
@@ -250,17 +321,16 @@ class Toolbox:
         self, conversation: Conversation, args: FindAppointmentsArgs
     ) -> ToolOutcome:
         phone = _check_phone(conversation, args.patient_phone)
-        async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-            appointments = await service.find_upcoming_appointments(
-                session, phone, now=self._clock()
-            )
+        appointments = await self._look_up(
+            lambda session: service.find_upcoming_appointments(session, phone, now=self._clock())
+        )
         # Changes can only be made to appointments found here, so the model cannot make up an ID.
         conversation.found = {
             number: FoundAppointment(
                 id=appointment.id,
                 phone=phone,
                 doctor_id=appointment.doctor_id,
-                doctor_name=appointment.doctor.name,
+                doctor_name=plain_doctor_name(appointment.doctor.name),
                 patient_name=appointment.patient_name,
                 start_time=appointment.start_time.astimezone(CLINIC_TIMEZONE),
             )
@@ -292,20 +362,23 @@ class Toolbox:
         phone = _check_phone(conversation, args.patient_phone)
         start_time = _clinic_time(args.date, args.time)
         try:
-            async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-                doctor, start_time = await service.check_slot(
+            doctor, start_time = await self._look_up(
+                lambda session: service.check_slot(
                     session, args.doctor_id, start_time, now=self._clock()
                 )
+            )
         except (SlotUnavailable, OutsideSchedule, PastTime) as error:
             conversation.pending = None  # The patient no longer wants the earlier details.
-            return await self._explain_slot_error(error, args.doctor_id, start_time)
+            return await self._explain_slot_error(conversation, error, args.doctor_id, start_time)
+        if question := await self._ask_about_other_date(conversation, doctor, start_time):
+            return question
         return self._read_back(
             conversation,
             PendingAction(
                 kind=ActionKind.BOOK,
                 appointment_id=uuid.uuid4(),
                 doctor_id=doctor.id,
-                doctor_name=doctor.name,
+                doctor_name=plain_doctor_name(doctor.name),
                 patient_name=name,
                 phone=phone,
                 start_time=start_time,
@@ -324,13 +397,16 @@ class Toolbox:
         if start_time == found.start_time:
             return ToolOutcome({"error": "same_time", "message": "It is already at this time."})
         try:
-            async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-                _, start_time = await service.check_slot(
+            doctor, start_time = await self._look_up(
+                lambda session: service.check_slot(
                     session, found.doctor_id, start_time, now=self._clock()
                 )
+            )
         except (SlotUnavailable, OutsideSchedule, PastTime) as error:
             conversation.pending = None
-            return await self._explain_slot_error(error, found.doctor_id, start_time)
+            return await self._explain_slot_error(conversation, error, found.doctor_id, start_time)
+        if question := await self._ask_about_other_date(conversation, doctor, start_time):
+            return question
         return self._read_back(
             conversation, _change(ActionKind.RESCHEDULE, found, start_time=start_time)
         )
@@ -347,13 +423,53 @@ class Toolbox:
             conversation, _change(ActionKind.CANCEL, found, start_time=found.start_time)
         )
 
+    async def _ask_about_other_date(
+        self, conversation: Conversation, doctor: Doctor, start_time: datetime
+    ) -> ToolOutcome | None:
+        """Stop an action for a date the patient has not asked for or agreed to, and ask."""
+        wanted = conversation.requested_dates
+        if not wanted or start_time.date() in wanted:
+            return None
+        conversation.pending = None
+        asked = min(wanted)
+        reason = await self._why_not(doctor.id, asked)
+        text = say(
+            f"ask_date_{reason}",
+            conversation.language,
+            doctor=plain_doctor_name(doctor.name),
+            asked=say_day(asked, conversation.language),
+            when=say_datetime(start_time, conversation.language),
+        )
+        return ToolOutcome(
+            {
+                "error": "patient_has_not_agreed_to_this_date",
+                "message": "Nothing was prepared. The patient was asked about the other date. If "
+                "they agree, call the prepare tool again.",
+            },
+            Reply(text, offers=start_time.date()),
+        )
+
+    async def _why_not(self, doctor_id: int, day: date) -> str:
+        """Why the date the patient asked for is not being used."""
+        try:
+            _, hours = await self.load_clinic()
+            if day.weekday() not in {period.weekday for period in hours.get(doctor_id, [])}:
+                return "closed"
+            slots = await self._look_up(
+                lambda session: service.get_free_slots(session, doctor_id, day, now=self._clock())
+            )
+        except (BookingError, *DATABASE_ERRORS):
+            return "different"
+        return "different" if slots else "full"
+
     def _read_back(self, conversation: Conversation, pending: PendingAction) -> ToolOutcome:
         """Replace the pending action, and read exactly what will be saved to the patient."""
-        pending.read_back_at = conversation.patient_messages
+        pending.prepared_at = conversation.patient_messages
+        pending.read_back_at = None
         conversation.pending = pending
+        text = _say_action("read_back", pending, conversation.language)
         return ToolOutcome(
-            {"status": "read_back_to_patient", "saved": False},
-            reply=_say_action("read_back", pending, conversation.language),
+            {"status": "read_back_to_patient", "saved": False}, Reply(text, asks_about=pending)
         )
 
     # Confirming
@@ -372,14 +488,32 @@ class Toolbox:
             return ToolOutcome(
                 {"error": "nothing_to_confirm", "message": "Call a prepare tool first."}
             )
-        if pending.read_back_at is None or conversation.patient_messages <= pending.read_back_at:
+        heard_at = pending.read_back_at
+        if conversation.patient_messages <= (heard_at or pending.prepared_at):
             return ToolOutcome(
                 {
                     "error": "patient_has_not_answered",
                     "message": "Wait for the patient to agree to the details. Nothing was saved.",
                 }
             )
+        if heard_at is None:
+            # The patient interrupted the details, so their "haan" cannot count as agreement.
+            return self._read_back(conversation, pending)
+        if refuses(conversation.last_patient_message):
+            return ToolOutcome(
+                {
+                    "error": "patient_did_not_agree",
+                    "message": "The patient said no. Ask what they would like to change.",
+                }
+            )
 
+        # Nothing may stop a save halfway: not an interruption, and not the end of a call.
+        save = asyncio.create_task(self._carry_out(conversation, pending))
+        self._saves.add(save)
+        save.add_done_callback(self._saves.discard)
+        return await asyncio.shield(save)
+
+    async def _carry_out(self, conversation: Conversation, pending: PendingAction) -> ToolOutcome:
         if pending.result_unknown:
             saved = await self._was_saved(pending)
             if saved is None:
@@ -388,7 +522,7 @@ class Toolbox:
                 return self._complete(conversation, pending)
 
         try:
-            async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
+            async with asyncio.timeout(SAVE_TIMEOUT_SECONDS), self._open_session() as session:
                 await self._save(session, pending)
         except (SlotUnavailable, AppointmentNotActive) as error:
             # After an unknown result, this can mean that our own earlier save worked.
@@ -396,7 +530,9 @@ class Toolbox:
                 return self._complete(conversation, pending)
             conversation.pending = None
             if isinstance(error, SlotUnavailable):
-                return await self._explain_slot_error(error, pending.doctor_id, pending.start_time)
+                return await self._explain_slot_error(
+                    conversation, error, pending.doctor_id, pending.start_time
+                )
             raise
         except BookingError:
             conversation.pending = None
@@ -437,10 +573,11 @@ class Toolbox:
     async def _was_saved(self, pending: PendingAction) -> bool | None:
         """Check the database for the change. None means we still cannot tell."""
         try:
-            async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-                appointment = await service.get_appointment(
+            appointment = await self._look_up(
+                lambda session: service.get_appointment(
                     session, pending.appointment_id, pending.phone
                 )
+            )
         except DATABASE_ERRORS:
             return None
         if appointment is None:
@@ -456,17 +593,20 @@ class Toolbox:
         conversation.pending = None
         conversation.found = {}  # These details are now out of date.
         conversation.last_completed = pending.kind
+        conversation.requested_dates = conversation.offered_dates = frozenset()
         return ToolOutcome(
             {"status": "saved", "action": pending.kind},
-            reply=_say_action("done", pending, conversation.language),
+            Reply(_say_action("done", pending, conversation.language), must_hear=True),
         )
 
     def _report_problem(
         self, conversation: Conversation, pending: PendingAction, sentence: str
     ) -> ToolOutcome:
         """Keep the action, and ask the patient before trying again."""
-        pending.read_back_at = conversation.patient_messages
-        return ToolOutcome({"error": sentence}, reply=say(sentence, conversation.language))
+        pending.prepared_at = conversation.patient_messages
+        pending.read_back_at = None
+        text = say(sentence, conversation.language)
+        return ToolOutcome({"error": sentence}, Reply(text, asks_about=pending, must_hear=True))
 
     async def _settle_unknown_result(self, conversation: Conversation) -> ToolOutcome | None:
         """Before replacing an action with an unknown result, find out what happened to it."""
@@ -488,24 +628,35 @@ class Toolbox:
         return ToolOutcome({"status": "discarded", "saved": False})
 
     async def _explain_slot_error(
-        self, error: BookingError, doctor_id: int, wanted: datetime
+        self, conversation: Conversation, error: BookingError, doctor_id: int, wanted: datetime
     ) -> ToolOutcome:
         """Add the closest free slots on the same date, so the agent can offer them."""
         result: Result = {"error": error.code, "message": error.message}
         try:
-            async with asyncio.timeout(DATABASE_TIMEOUT_SECONDS), self._open_session() as session:
-                slots = await service.get_free_slots(
+            slots = await self._look_up(
+                lambda session: service.get_free_slots(
                     session, doctor_id, wanted.date(), now=self._clock()
                 )
-                hours = await service.get_weekly_hours(session)
+            )
+            _, hours = await self.load_clinic()
         except (BookingError, *DATABASE_ERRORS):
             return ToolOutcome(result)
         closest = sorted(slots, key=lambda slot: abs(slot - wanted))[:MAX_SLOTS]
         result["date"] = say_date(wanted)
         result["other_free_slots_on_this_date"] = [f"{slot:%H:%M}" for slot in sorted(closest)]
         if not slots:
+            _note_unavailable(conversation, wanted.date())
+            result["next_step"] = (
+                "First say that this date is not available, and ask if another date is fine."
+            )
             result["doctor_working_hours"] = _describe_hours(hours.get(doctor_id, []))
         return ToolOutcome(result)
+
+
+def _note_unavailable(conversation: Conversation, day: date) -> None:
+    """If we did not recognise the patient's date, the date the model looked up stands for it."""
+    if not conversation.requested_dates:
+        conversation.requested_dates = frozenset({day})
 
 
 def _clinic_time(on_date: date, clock_time: str) -> datetime:

@@ -1,0 +1,78 @@
+"""The booking service without a database: closed on Sundays, and full on Friday 11 January."""
+
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.booking import service
+from app.booking.errors import OutsideSchedule, SlotUnavailable
+from app.booking.service import CLINIC_TIMEZONE
+from app.models import Doctor
+
+FULL_DAY = date(2030, 1, 11)
+
+
+def no_database() -> Any:
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    return session()
+
+
+def patch_clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    doctor = Doctor(id=1, name="Dr. Asha Verma (Demo)", speciality="General", active=True)
+    appointment = SimpleNamespace(
+        id=uuid.uuid4(),
+        doctor_id=1,
+        doctor=doctor,
+        patient_name="Asha",
+        start_time=datetime(2030, 1, 8, 10, tzinfo=CLINIC_TIMEZONE),
+    )
+    state = SimpleNamespace(booked=[], moved=[])
+
+    async def list_doctors(_: Any) -> list[Doctor]:
+        return [doctor]
+
+    async def get_weekly_hours(_: Any) -> dict[int, list[Any]]:
+        periods = [
+            SimpleNamespace(weekday=day, start_time=time(9), end_time=time(12)) for day in range(6)
+        ]
+        return {1: periods}
+
+    async def get_free_slots(_: Any, __: int, day: date, *, now: datetime) -> list[datetime]:
+        if day.weekday() == 6 or day == FULL_DAY:
+            return []
+        return [datetime.combine(day, time(hour), CLINIC_TIMEZONE) for hour in (9, 10, 11)]
+
+    async def check_slot(_: Any, __: int, start: datetime, *, now: datetime) -> Any:
+        if start.weekday() == 6:
+            raise OutsideSchedule
+        if start.date() == FULL_DAY:
+            raise SlotUnavailable
+        return doctor, start
+
+    async def book(_: Any, **details: Any) -> None:
+        state.booked.append(details["start_time"])
+
+    async def find(*_: Any, **__: Any) -> list[Any]:
+        return [appointment]
+
+    async def move(_: Any, **details: Any) -> None:
+        state.moved.append(details["new_start_time"])
+
+    for name, fake in {
+        "list_doctors": list_doctors,
+        "get_weekly_hours": get_weekly_hours,
+        "get_free_slots": get_free_slots,
+        "check_slot": check_slot,
+        "book_appointment": book,
+        "find_upcoming_appointments": find,
+        "reschedule_appointment": move,
+    }.items():
+        monkeypatch.setattr(service, name, fake)
+    return state

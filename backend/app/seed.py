@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import close_engine, get_engine
 from app.models import Doctor, DoctorSchedule
+from app.redaction import install as hide_secrets
 
 MON, TUE, WED, THU, FRI, SAT = range(6)
 
@@ -66,4 +67,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    hide_secrets(output=True)
     asyncio.run(main())

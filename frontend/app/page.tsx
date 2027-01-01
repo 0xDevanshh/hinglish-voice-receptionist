@@ -1,5 +1,5 @@
 import { BackendStatus } from "@/components/backend-status";
-import { Chat } from "@/components/chat";
+import { ReceptionDesk } from "@/components/reception-desk";
 
 export default function Home() {
   return (
@@ -13,7 +13,7 @@ export default function Home() {
       <p className="rounded-lg bg-amber-100 px-4 py-2 text-sm text-amber-950">
         Demo only. Please do not enter real patient details.
       </p>
-      <Chat />
+      <ReceptionDesk />
     </main>
   );
 }

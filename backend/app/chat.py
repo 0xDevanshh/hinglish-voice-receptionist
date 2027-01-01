@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from app.agent.conversation import Conversation
 from app.agent.receptionist import Receptionist, ReceptionistUnavailable
 from app.config import get_settings
-from app.database import open_session
+from app.database import open_read_session, open_session
 from app.llm.sarvam import SarvamLLM
 
 logger = logging.getLogger(__name__)
@@ -92,7 +92,7 @@ def get_llm() -> SarvamLLM:
 
 @lru_cache
 def get_receptionist() -> Receptionist:
-    return Receptionist(get_llm(), open_session)
+    return Receptionist(get_llm(), open_session, open_read_session=open_read_session)
 
 
 @lru_cache
@@ -101,6 +101,8 @@ def get_session_store() -> SessionStore:
 
 
 async def close_llm() -> None:
+    if get_receptionist.cache_info().currsize:
+        await get_receptionist().finish_saves()
     if get_llm.cache_info().currsize:
         await get_llm().close()
         get_llm.cache_clear()

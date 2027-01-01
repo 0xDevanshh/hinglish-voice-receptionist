@@ -29,6 +29,9 @@ class LLMReply:
 class LLM(Protocol):
     async def complete(self, messages: list[Message], tools: list[dict[str, Any]]) -> LLMReply: ...
 
+    async def warm_up(self) -> None:
+        """Connect early, so the first reply does not wait for it. Must not cost anything."""
+
 
 class LLMError(Exception):
     """The LLM could not answer. Never includes the key, the request or the response."""

@@ -34,6 +34,9 @@ class FakeLLM:
             raise step
         return step(messages) if callable(step) else step
 
+    async def warm_up(self) -> None:
+        self.warmed_up = True
+
     def last_result(self) -> dict[str, Any]:
         """The tool result the model saw most recently."""
         return json.loads(self.requests[-1][-1]["content"])

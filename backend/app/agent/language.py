@@ -16,7 +16,9 @@ class Language(StrEnum):
 
 
 _HINGLISH_WORDS = set(
-    """aap aaj abhi accha achha baje chahiye chahte dopahar haan hai hain ho hoon hu hun
+    """aap aapka aapke aapki aapko apna apne apni bataiye batayenge chahenge dijiye kaunsa kaunse
+    kijiye karti karungi sakti rahega raha rahi aaj abhi accha achha baje chahiye chahte
+    dopahar haan hai hain ho hoon hu hun
     ji ka kab kal karna karni kar karo ke ki kitne ko koi kya liye main mai mein mera meri
     mujhe naam nahi nahin namaste parso raat se shaam subah theek thik wala wali""".split()
 )
@@ -50,6 +52,13 @@ def say_date(value: date) -> str:
     return f"{value:%A}, {value.day} {value:%B %Y}"
 
 
+def say_day(value: date, language: Language) -> str:
+    """A date without a time, in the patient's language."""
+    if language == Language.HINDI:
+        return f"{_HINDI_DAYS[value.weekday()]}, {value.day} {_HINDI_MONTHS[value.month - 1]}"
+    return f"{value:%A}, {value.day} {value:%B}"
+
+
 def say_datetime(value: datetime, language: Language) -> str:
     """Say a clinic time with its full date, for example in a read-back."""
     if language == Language.ENGLISH:
@@ -63,6 +72,94 @@ def say_datetime(value: datetime, language: Language) -> str:
         day, month = _HINDI_DAYS[value.weekday()], _HINDI_MONTHS[value.month - 1]
         return f"{day}, {value.day} {month} {value.year} को {hindi_part} {clock} बजे"
     return f"{say_date(value)} ko {hinglish_part} {clock} baje"
+
+
+def plain_doctor_name(name: str) -> str:
+    """Leave out notes in brackets, such as "(Demo)", which should not be spoken."""
+    return re.sub(r"\s*\([^)]*\)", "", name).strip()
+
+
+# No \b next to Devanagari: Python does not count its vowel signs as letters.
+_AGREES = re.compile(
+    r"\b(haa?n|haanji|yes|yeah|yep|ok|okay|sure|thee?k|sahi|bilkul|kar do|kar dijiye|kardo)\b"
+    r"|हाँ|हां|ठीक|सही|बिल्कुल|कर दो|कर दीजिए|कर दें|यस|ओके",
+    re.IGNORECASE,
+)
+_REFUSES = re.compile(
+    r"\b(nahi|nahin|nai|na|no|nope|don'?t|not|galat|wrong|ruko|rukiye|wait)\b"
+    r"|नहीं|नही|ना(?![\u0900-\u097F])|नो(?![\u0900-\u097F])|ग़?लत|रुको|रुकिए",
+    re.IGNORECASE,
+)
+_FORBIDS = re.compile(
+    r"\bmat (kar|karo|karna|kijiye|book)\b|\b(don'?t|do not)\b|मत (?:कर|कीजिए|book|बुक)",
+    re.IGNORECASE,
+)
+
+
+def refuses(text: str) -> bool:
+    """True for a clear no, such as "nahi" or "मत करो". The model decides everything else."""
+    if _FORBIDS.search(text):
+        return True
+    return bool(_REFUSES.search(text)) and not _AGREES.search(text)
+
+
+_ACCEPTS_DATE = re.compile(
+    r"\b(ji|chalega|chalegi|chal jayega|done|fine|works|\d{1,2}(:\d\d)? ?(baje|am|pm|a\.m|p\.m))\b"
+    r"|जी(?![\u0900-\u097F])|चलेगा|चलेगी|चल जाएगा|\d ?बजे",
+    re.IGNORECASE,
+)
+_UNAVAILABLE = re.compile(
+    r"\b(nahi|nahin|no|not|isn't|doesn't|closed|unavailable|full|band|chh?utti)\b"
+    r"|नहीं|नही|बंद|छुट्टी|फ़ुल|फुल",
+    re.IGNORECASE,
+)
+
+
+def accepts_date(text: str) -> bool:
+    """True if this agrees to the date we just offered, or picks a time on it."""
+    agrees = _AGREES.search(text) or _ACCEPTS_DATE.search(text)
+    return bool(agrees) and not _REFUSES.search(text) and not _FORBIDS.search(text)
+
+
+def says_unavailable(text: str) -> bool:
+    return _UNAVAILABLE.search(text) is not None
+
+
+_HOLDS_SLOT = re.compile(
+    r"\b(fix|note|hold|reserve|block|pakk?a) (kar|ho)\b|\brakh (diya|deti|leti|liya)\b"
+    r"|\b(noted|reserved|held|holding|on hold)\b|\b(reserve|hold) (it|this|that|the)\b"
+    r"|(fix|note|hold|reserve|block|फिक्स|फ़िक्स|नोट|होल्ड|रिज़र्व|रिजर्व|पक्का) (कर|हो)"
+    r"|रख (दिया|देती|लेती|लिया)",
+    re.IGNORECASE,
+)
+
+
+def claims_to_hold_slot(text: str) -> bool:
+    """Nothing is held before it is saved, so "slot fix kar deti hoon" would mislead a patient."""
+    return _HOLDS_SLOT.search(text) is not None
+
+
+_ASKS_TO_CONFIRM = re.compile(
+    r"\b(is (this|that|it|everything) (correct|right|ok|okay)|shall i (book|confirm))\b"
+    r"|\bkya (yeh|ye|yah|sab) (sahi|theek|thik)\b|\b(book|confirm) kar (doon|dun|du|loon)\b"
+    r"|क्या (यह|ये|सब) (सही|ठीक)|(confirm|कन्फ़र्म|book|बुक) कर (दूँ|दूं|लूँ|लूं|लेती)",
+    re.IGNORECASE,
+)
+
+
+def asks_to_confirm(text: str) -> bool:
+    """Only the read-back may ask this. Otherwise the patient has to agree twice."""
+    return _ASKS_TO_CONFIRM.search(text) is not None
+
+
+def in_wrong_language(text: str, language: Language) -> bool:
+    """True only for a clear mismatch, so a single word such as "Ji" is fine in any language."""
+    if re.search(r"[\u0900-\u097F]", text):
+        return language != Language.HINDI
+    words = re.findall(r"[a-z]+", text.lower())
+    if language == Language.ENGLISH:
+        return sum(word in _HINGLISH_WORDS for word in words) >= 2
+    return len(words) >= 3 and detect_language(text, language) != language
 
 
 def say_phone(phone: str) -> str:
@@ -93,6 +190,22 @@ _SENTENCES: dict[str, dict[Language, str]] = {
         "Kya main ise confirm kar doon?",
         Language.HINDI: "{patient} की {doctor} के साथ {when} वाली अपॉइंटमेंट कैंसल होगी। "
         "क्या मैं इसे कन्फ़र्म कर दूँ?",
+    },
+    "ask_date_closed": {
+        Language.ENGLISH: "{doctor} is not available on {asked}. Shall I look at {when} instead?",
+        Language.HINGLISH: "{asked} ko {doctor} available nahi hain. Kya {when} theek rahega?",
+        Language.HINDI: "{asked} को {doctor} उपलब्ध नहीं हैं। क्या {when} ठीक रहेगा?",
+    },
+    "ask_date_full": {
+        Language.ENGLISH: "{doctor} has no free slot on {asked}. Shall I look at {when} instead?",
+        Language.HINGLISH: "{asked} ko {doctor} ka koi slot khaali nahi hai. "
+        "Kya {when} theek rahega?",
+        Language.HINDI: "{asked} को {doctor} का कोई slot खाली नहीं है। क्या {when} ठीक रहेगा?",
+    },
+    "ask_date_different": {
+        Language.ENGLISH: "You asked for {asked}. Would you like {when} instead?",
+        Language.HINGLISH: "Aapne {asked} kaha tha. Kya uski jagah {when} theek rahega?",
+        Language.HINDI: "आपने {asked} कहा था। क्या उसकी जगह {when} ठीक रहेगा?",
     },
     "done_book": {
         Language.ENGLISH: "Your appointment with {doctor} is booked for {when}.",

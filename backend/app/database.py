@@ -1,20 +1,26 @@
 """Database connection setup for Neon PostgreSQL."""
 
 import logging
+import time
 from collections.abc import AsyncIterator
 from functools import lru_cache
+from typing import Any
 
-from sqlalchemy import URL, make_url
+from sqlalchemy import URL, AsyncAdaptedQueuePool, PoolProxiedConnection, event, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from app.config import get_settings
+from app.timing import current_database_timings, milliseconds_since
 
 # SQLAlchemy's pool logs include the database host and user when a connection fails.
 # The error itself is still raised, and the API logs its type.
 logging.getLogger("sqlalchemy.pool").setLevel(logging.CRITICAL + 1)
 
-CONNECT_TIMEOUT_SECONDS = 10
+# This limit applies to each address in turn, and Neon has three. At 10 seconds, two dead
+# addresses were enough to make a patient wait 20 seconds.
+CONNECT_TIMEOUT_SECONDS = 3
+POOL_TIMEOUT_SECONDS = 5
 SECURE_SSL_MODES = {"require", "verify-ca", "verify-full"}
 
 
@@ -50,19 +56,50 @@ def direct_host(host: str) -> str:
     return endpoint.removesuffix("-pooler") + dot + rest
 
 
+class TimedPool(AsyncAdaptedQueuePool):
+    """Records how long it takes to get a connection, including waiting and testing it."""
+
+    def connect(self) -> PoolProxiedConnection:
+        started = time.perf_counter()
+        try:
+            return super().connect()
+        finally:
+            current_database_timings().pool_ms.append(milliseconds_since(started))
+
+
 def build_engine(url: URL) -> AsyncEngine:
-    return create_async_engine(
+    engine = create_async_engine(
         url,
-        # Neon closes connections when it pauses. Test each one before using it, and
-        # replace old ones. This never re-runs a statement, so it cannot book twice.
+        poolclass=TimedPool,
+        # Neon closes connections when it pauses. Test each one before using it. This
+        # never re-runs a statement, so it cannot book twice.
         pool_pre_ping=True,
-        pool_recycle=240,
-        pool_timeout=CONNECT_TIMEOUT_SECONDS,
+        pool_timeout=POOL_TIMEOUT_SECONDS,
         # Prepared statements are turned off because Neon's pooler shares connections.
         connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS, "prepare_threshold": None},
         # Keep patient names and phone numbers out of error messages.
         hide_parameters=True,
     )
+    _record_timings(engine)
+    return engine
+
+
+def _record_timings(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "do_connect")
+    def connect(dialect: Any, _: Any, args: Any, options: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return dialect.connect(*args, **options)
+        finally:
+            current_database_timings().connect_ms.append(milliseconds_since(started))
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def before_query(_: Any, __: Any, ___: Any, ____: Any, context: Any, _____: Any) -> None:
+        context.query_started = time.perf_counter()
+
+    @event.listens_for(engine.sync_engine, "after_cursor_execute")
+    def after_query(_: Any, __: Any, ___: Any, ____: Any, context: Any, _____: Any) -> None:
+        current_database_timings().query_ms.append(milliseconds_since(context.query_started))
 
 
 @lru_cache
@@ -72,6 +109,12 @@ def get_engine() -> AsyncEngine:
 
 def open_session() -> AsyncSession:
     return AsyncSession(get_engine(), expire_on_commit=False)
+
+
+def open_read_session() -> AsyncSession:
+    """For lookups only. Each query is its own transaction, which saves two round trips."""
+    engine = get_engine().execution_options(isolation_level="AUTOCOMMIT")
+    return AsyncSession(engine, expire_on_commit=False)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

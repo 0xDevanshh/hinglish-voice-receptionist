@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
@@ -16,6 +17,15 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:3000"]
     sarvam_api_key: SecretStr = SecretStr("")
     sarvam_model: str = "sarvam-105b-conversations"
+
+    # Voice calls. Shorter silence answers faster, but cuts in on slow speakers.
+    voice_stt_model: Literal["saaras:v4", "saaras:v3-realtime"] = "saaras:v4"
+    voice_stt_stream_type: Literal["fast", "balanced", "simulated"] = "fast"
+    voice_silence_ms: int = Field(400, ge=200, le=3000)
+    voice_tts_model: str = "bulbul:v4-flash"
+    voice_tts_voice: str = "aparna_hi_customer"
+    voice_tts_pace: float = Field(1.0, ge=0.5, le=2.0)
+    voice_max_calls: int = Field(2, ge=1, le=20)
 
     # Neon connection strings. SecretStr keeps them out of logs and error messages.
     database_url: SecretStr = SecretStr("")

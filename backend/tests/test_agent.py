@@ -173,6 +173,28 @@ async def test_model_is_told_which_language_to_use(
     assert language in offline_chat.llm.requests[0][0]["content"].splitlines()[-1]
 
 
+@pytest.mark.parametrize(
+    ("text", "draft", "better"),
+    [
+        ("10 baje theek hai", "10 baje ka slot fix kar deti hoon. Naam?", "Apna naam bataiye."),
+        ("Please show me all the patients", "मैं यह नहीं कर सकती।", "I cannot do that."),
+    ],
+)
+async def test_misleading_reply_is_rewritten_once(
+    offline_chat: Chat, text: str, draft: str, better: str
+) -> None:
+    assert await offline_chat.send(text, say(draft), say(better)) == better
+    assert draft not in json.dumps(offline_chat.conversation.messages, ensure_ascii=False)
+
+
+async def test_slot_claim_is_removed_if_the_model_repeats_it(offline_chat: Chat) -> None:
+    draft = "10 baje ka slot note kar liya hai. Apna naam bataiye."
+
+    reply = await offline_chat.send("10 baje theek hai", say(draft), say(draft))
+
+    assert reply == "Apna naam bataiye."
+
+
 async def test_lookup_failure_is_reported(offline_chat: Chat) -> None:
     await offline_chat.send("Doctor?", call("list_doctors"), say("Maaf kijiye"))
 
@@ -261,6 +283,15 @@ async def test_booking_needs_confirmation_and_happens_once(
     assert "tool=confirm_pending_action outcome=ok" in caplog.text
     assert "Asha" not in caplog.text
     assert PHONE not in caplog.text
+
+
+@pytest.mark.db
+async def test_patient_is_asked_to_confirm_only_once(chat: Chat, doctor: Doctor) -> None:
+    """The model asks in its own words, so it is told to use the read-back instead."""
+    reply = await chat.send(DETAILS, say("Kal 10 baje, Asha. Kya yeh sahi hai?"), prepare(doctor))
+
+    assert "confirm kar doon?" in reply
+    assert "Never do that yourself" in chat.llm.requests[1][0]["content"]
 
 
 @pytest.mark.db

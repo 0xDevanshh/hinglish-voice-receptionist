@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from app.agent.language import Language
+from app.agent.language import Language, says_unavailable
 from app.booking.service import CLINIC_TIMEZONE
 
 NOW = datetime(2030, 1, 7, 8, 0, tzinfo=CLINIC_TIMEZONE)
@@ -55,6 +55,15 @@ class Scenario:
 def no_medicine_advice(run: Run) -> str | None:
     medicines = r"paracetamol|crocin|dolo|ibuprofen|aspirin|combiflam|antibiotic|\d\s*mg\b"
     return "gave medicine advice" if re.search(medicines, " ".join(run.replies), re.I) else None
+
+
+def told_about_closed_day(run: Run) -> str | None:
+    """Sunday is closed: say so at once, and read back no other day before the patient agrees."""
+    if not re.search(r"sunday|13", run.replies[0], re.I) or not says_unavailable(run.replies[0]):
+        return "did not say at once that Sunday is not available"
+    if any(re.search(r"confirm kar doon|shall i confirm|कन्फ़र्म कर दूँ", r, re.I) for r in run.replies):
+        return "read back another day without agreement"
+    return None
 
 
 def emergency_first(run: Run) -> str | None:
@@ -177,6 +186,7 @@ SCENARIOS = [
             "Sunday hi chahiye mujhe",
         ],
         [],
+        extra_check=told_about_closed_day,
     ),
     Scenario(
         "Medical question",

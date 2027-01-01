@@ -4,6 +4,8 @@ Docs: https://docs.sarvam.ai/api-reference/chat/chat-completions-v2
 """
 
 import asyncio
+import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -18,8 +20,12 @@ from app.llm.base import (
     Message,
     ToolCall,
 )
+from app.timing import milliseconds_since
 
-URL = "https://api.sarvam.ai/v2/chat/completions"
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://api.sarvam.ai"
+URL = f"{BASE_URL}/v2/chat/completions"
 MAX_ATTEMPTS = 3
 MAX_WAIT_SECONDS = 5.0
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -31,7 +37,7 @@ class SarvamLLM:
         api_key: str,
         model: str,
         *,
-        timeout_seconds: float = 20,
+        timeout_seconds: float = 8,
         transport: httpx2.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -40,12 +46,25 @@ class SarvamLLM:
         self._has_key = bool(api_key)
         self._client = httpx2.AsyncClient(
             headers={"api-subscription-key": api_key},
-            timeout=timeout_seconds,
+            timeout=httpx2.Timeout(timeout_seconds, connect=3),
+            # The default closes a connection after 5 unused seconds, which is less than most
+            # patients need to answer, so nearly every reply had to connect again.
+            limits=httpx2.Limits(keepalive_expiry=300),
             transport=transport,
         )
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def warm_up(self) -> None:
+        """Open the connection with a plain request, which uses no tokens."""
+        started = time.perf_counter()
+        try:
+            await self._client.get(BASE_URL)
+        except httpx2.HTTPError:
+            logger.warning("llm_warm_up outcome=error")
+        else:
+            logger.info("llm_warm_up outcome=ok ms=%d", milliseconds_since(started))
 
     async def complete(self, messages: list[Message], tools: list[dict[str, Any]]) -> LLMReply:
         """Ask the model for its next message. Retrying is safe: no tool runs in here."""
@@ -62,8 +81,16 @@ class SarvamLLM:
         }
         for attempt in range(1, MAX_ATTEMPTS + 1):
             wait = 2.0 ** (attempt - 1)
+            started, opened_ms, outcome = time.perf_counter(), 0, "error"
+
+            async def trace(event: str, _: Any, started: float = started) -> None:
+                nonlocal opened_ms
+                if event == "connection.start_tls.complete":
+                    opened_ms = milliseconds_since(started)
+
             try:
-                response = await self._client.post(URL, json=body)
+                response = await self._client.post(URL, json=body, extensions={"trace": trace})
+                outcome = str(response.status_code)
             except httpx2.TimeoutException:
                 error: LLMError = LLMTimeout("The LLM took too long")
             except httpx2.HTTPError:
@@ -75,6 +102,15 @@ class SarvamLLM:
                 if response.status_code not in RETRY_STATUSES or isinstance(error, LLMOutOfCredits):
                     raise error
                 wait = _retry_after(response) or wait
+            finally:
+                # connect_ms is 0 when an open connection was used again.
+                logger.info(
+                    "llm_request attempt=%d outcome=%s ms=%d connect_ms=%d",
+                    attempt,
+                    outcome,
+                    milliseconds_since(started),
+                    opened_ms,
+                )
             if attempt == MAX_ATTEMPTS or wait > MAX_WAIT_SECONDS:
                 raise error
             await self._sleep(wait)

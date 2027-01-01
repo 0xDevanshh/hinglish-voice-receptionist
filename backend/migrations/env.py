@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, pool
 from app.config import get_settings
 from app.database import CONNECT_TIMEOUT_SECONDS, parse_database_url
 from app.models import Base
+from app.redaction import install as hide_secrets
 
 
 def run_migrations() -> None:
@@ -27,4 +28,5 @@ def run_migrations() -> None:
             context.run_migrations()
 
 
+hide_secrets()
 run_migrations()

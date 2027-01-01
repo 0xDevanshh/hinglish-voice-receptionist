@@ -1,10 +1,10 @@
 # Hinglish Voice Receptionist
 
-A browser-based AI receptionist for a clinic. Patients will speak in Hinglish to
+A browser-based AI receptionist for a clinic. Patients speak in Hinglish to
 check free slots and to book, reschedule or cancel appointments.
 
-> **Work in progress.** So far patients can type to an AI receptionist that books,
-> reschedules and cancels appointments. Voice is not built yet.
+> **Work in progress.** Patients can talk or type to an AI receptionist that
+> books, reschedules and cancels appointments. There is no login or staff page yet.
 
 > **Do not deploy this publicly.** The API has no login yet, so anyone who can
 > reach it can use it. Use fake patient data only.
@@ -14,8 +14,9 @@ check free slots and to book, reschedule or cancel appointments.
 - **Backend:** Python 3.12, uv, FastAPI, SQLAlchemy 2, Alembic
 - **Database:** Neon PostgreSQL
 - **AI:** Sarvam `sarvam-105b-conversations`, with a hand-written tool-calling loop
+- **Voice:** Pipecat with WebRTC, Sarvam `saaras:v4` (speech to text) and
+  `bulbul:v4-flash` (text to speech)
 - **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS
-- **Planned:** Pipecat, Sarvam AI (speech-to-text and text-to-speech)
 
 ## Setup on a Mac
 
@@ -28,7 +29,7 @@ cd hinglish-voice-receptionist
 cp .env.example .env
 ```
 
-Set `SARVAM_API_KEY` in `.env` to use the chat. Never commit `.env`.
+Set `SARVAM_API_KEY` in `.env` to use the chat and voice calls. Never commit `.env`.
 
 ### Set up the database
 
@@ -68,7 +69,7 @@ npm run dev
 ```
 
 Open <http://localhost:3000>. The page should say "Backend: online", and you can
-chat with the receptionist. Please use fake names and phone numbers.
+chat with the receptionist or click **Talk to receptionist**. Please use fake names and phone numbers.
 
 The frontend calls `http://localhost:8000` by default. To change that, copy
 `frontend/.env.example` to `frontend/.env.local` and edit it.
@@ -102,11 +103,56 @@ The frontend calls `http://localhost:8000` by default. To change that, copy
 - **Limits:** 500 characters a message, 50 messages a chat, 500 chats at once,
   and one message at a time in each chat.
 - **Logs** contain tool names, results and timings, but no messages, names or
-  phone numbers.
+  phone numbers. Connection details and keys are hidden by `app/redaction.py`.
 - **Privacy:** messages are sent to Sarvam AI, which keeps workspace data until
   you set a retention period in its dashboard.
 - **Emergencies:** clear emergency words always get the advice to call 112, even
   if the model is down. This is a demo and not a medical service.
+
+## Voice receptionist
+
+```mermaid
+flowchart LR
+    Browser["Browser: microphone and speaker"] -- "audio (WebRTC)" --> STT["Sarvam speech to text"]
+    STT -- text --> Turns["Turn handling: pauses, interruptions, phone numbers"]
+    Turns --> Agent["Agent and its tools (shared with chat)"]
+    Agent --> Booking["Booking service"] --> DB[("Neon PostgreSQL")]
+    Agent <--> LLM["Sarvam LLM"]
+    Agent -- "reply" --> TTS["Sarvam text to speech"]
+    TTS -- "audio (WebRTC)" --> Browser
+```
+
+Everything between the browser, Sarvam and Neon runs inside the FastAPI backend.
+
+- **A "haan" counts only after the whole read-back has played.** If the patient
+  interrupts it, nothing is saved and the details are read again.
+- **Phone numbers can be spoken in parts.** An incomplete number gets a longer
+  pause, and then the receptionist says which digits it heard.
+- **Another date needs a yes.** If the day is closed or full, code stops any
+  other date until the patient has heard about it and agreed. Chat does this too.
+- **A save is never cut off** by an interruption or the end of a call.
+- **Limits:** 5 minutes a call, 2 calls at once, and a call ends after 30 seconds
+  of silence. Change the number of calls with `VOICE_MAX_CALLS`.
+- **Privacy:** audio is sent to Sarvam AI. This app does not record or save it.
+- **Local use only.** Calls connect directly to the backend, so calls over the
+  internet would also need a TURN server.
+
+### Measured delay
+
+From the moment the patient stops speaking until the browser plays the reply,
+measured in Chrome on one 150-second test call with generated speech (11 turns,
+January 2027):
+
+| | Time |
+| --- | --- |
+| **Median** (target: under 1.5 s) | **1.42 s** |
+| Slowest | 2.29 s |
+
+Typical parts of one reply: about 0.1 s for the final text, 0.2 s for the agent
+(0.5 s or more when it uses the database), and 0.2 s for the first sound. Most of
+the rest is the 0.4 s of silence that shows the patient has finished, plus
+detecting it, the network and audio buffering. An earlier test measured a median
+of 1.63 s, so expect it to vary.
 
 ### Live evaluation
 

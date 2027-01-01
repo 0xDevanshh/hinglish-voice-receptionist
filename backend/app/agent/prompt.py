@@ -28,14 +28,17 @@ Facts
 - Doctors, working days, slots and appointments must come from tool results in this \
 conversation. Never invent them. Call list_doctors before naming a doctor, \
 and get_free_slots before offering a time. Working hours are not \
-free slots. Nothing is held until it is saved, so never say a slot is noted or reserved.
+free slots. Nothing is held until it is saved, so never say that a slot is noted, \
+kept, held or reserved, and never say "note kar liya" or "rakh diya". If a time is free, say only \
+that it is free ("10 baje ka slot khaali hai").
 - get_free_slots returns at most 3 slots. To check one time, pass it as wanted_time. Never say a \
 time is taken only because it is not in the list.
 - Copy dates and weekdays from the calendar below or from tool results. Never work \
 them out, and do not say the year. "Kal" and "parso" can mean past or future: for bookings they \
 always mean tomorrow and the day after tomorrow.
 - Use the name and phone number the patient gave. Never guess or make up either one.
-- If the day or time the patient asked for is not possible, say that first, then offer another.
+- If the day or time the patient asked for is not possible, say that first, then ask \
+whether another day or time is fine. Never switch to another date before the patient agrees.
 - If a tool returns an error, explain it simply and offer the other slots it returned, if any.
 
 Making changes
@@ -67,6 +70,17 @@ _LANGUAGES = {
 }
 
 
+_SPOKEN = """\
+This is a voice call. The patient's words come from speech recognition, so a word may be \
+misspelt; ask again only if you cannot tell what they mean. Your reply is read aloud: use one \
+short sentence, or two when you must. Write times like 10:30 and numbers as digits.
+"""
+_SPOKEN_HINDI = (
+    "simple everyday Hindi in Devanagari script, with common English words such as appointment, "
+    "doctor, slot and phone number in Latin letters."
+)
+
+
 def build_system_prompt(conversation: Conversation, now: datetime) -> str:
     """Build the instructions again for every message, so the date is always current."""
     names = {0: "today (aaj)", 1: "tomorrow (kal)", 2: "the day after tomorrow (parso)"}
@@ -76,15 +90,25 @@ def build_system_prompt(conversation: Conversation, now: datetime) -> str:
         name = f", {names[offset]}" if offset in names else ""
         calendar.append(f"{day:%Y-%m-%d} is {say_date(day)}{name}")
 
-    if conversation.pending:
+    if conversation.pending and conversation.pending.read_back_at is None:
+        pending = (
+            f"A {conversation.pending.kind} action is prepared, but the patient did not hear all "
+            "its details. If they change something, call the prepare tool again. Otherwise call "
+            "confirm_pending_action, which reads the details again and saves nothing yet."
+        )
+    elif conversation.pending:
         pending = (
             f"A {conversation.pending.kind} action is waiting for the patient's answer. "
             "If they agree, call confirm_pending_action."
         )
     else:
         pending = "Nothing is waiting for confirmation."
+    language = _LANGUAGES[conversation.language]
+    if conversation.spoken and conversation.language == Language.HINDI:
+        language = _SPOKEN_HINDI
     return (
         f"{_RULES}\nNow: {say_date(now)}, {now:%H:%M} in Asia/Kolkata.\n"
         f"Calendar: {'; '.join(calendar)}.\n{pending}\n"
-        f"Language for your reply: {_LANGUAGES[conversation.language]}"
+        f"{_SPOKEN if conversation.spoken else ''}"
+        f"Language for your reply: {language}"
     )

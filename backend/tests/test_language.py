@@ -2,7 +2,14 @@ from datetime import datetime
 
 import pytest
 
-from app.agent.language import Language, clean_for_speech, detect_language, say_datetime
+from app.agent.language import (
+    Language,
+    claims_to_hold_slot,
+    clean_for_speech,
+    detect_language,
+    in_wrong_language,
+    say_datetime,
+)
 
 E, HG, HI = Language.ENGLISH, Language.HINGLISH, Language.HINDI
 
@@ -44,3 +51,35 @@ def test_clean_for_speech() -> None:
     text = "**Namaste!** 😊\n- 10:00 baje\n- 10:30 baje\n1. Dr. Test"
 
     assert clean_for_speech(text) == "Namaste! 10:00 baje 10:30 baje Dr. Test"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Slot fix kar deti hoon", "Maine note kar liya", "10 बजे का slot hold कर दिया है", "Noted!"],
+)
+def test_slot_claims(text: str) -> None:
+    assert claims_to_hold_slot(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["10 baje ka slot khaali hai", "किस समय पर रखना चाहेंगे?", "Kya main confirm kar doon?"]
+)
+def test_not_slot_claims(text: str) -> None:
+    assert not claims_to_hold_slot(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "wrong"),
+    [
+        ("मैं मदद कर सकती हूँ।", E, True),
+        ("Aap kaunsa time chahenge?", E, True),
+        ("Ji", E, False),
+        ("10:30 is free. What is your name?", E, False),
+        ("What is your name?", HG, True),
+        ("Apna naam bataiye.", HG, False),
+        ("Apna naam bataiye, aap kab aana chahenge?", HI, True),
+        ("अपना phone number बताइए।", HI, False),
+    ],
+)
+def test_wrong_language(text: str, language: Language, wrong: bool) -> None:
+    assert in_wrong_language(text, language) is wrong

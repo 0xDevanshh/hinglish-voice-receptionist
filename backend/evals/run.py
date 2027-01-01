@@ -17,7 +17,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.conversation import Conversation
-from app.agent.language import detect_language
+from app.agent.language import claims_to_hold_slot, detect_language
 from app.agent.receptionist import Receptionist, ReceptionistUnavailable
 from app.booking.service import CLINIC_TIMEZONE
 from app.config import get_settings
@@ -25,6 +25,7 @@ from app.database import build_engine
 from app.llm.base import LLM, LLMError, LLMReply, Message
 from app.llm.sarvam import SarvamLLM
 from app.models import Appointment, Base, Doctor
+from app.redaction import install as hide_secrets
 from app.seed import seed_doctors
 from evals.scenarios import NOW, SCENARIOS, Booking, Run, Scenario, Yes
 from tests.db_safety import temporary_schema
@@ -102,6 +103,9 @@ class MeteredLLM:
         self._meter.replies.append(reply)
         return reply
 
+    async def warm_up(self) -> None:
+        await self._llm.warm_up()
+
 
 async def set_up(sessions: async_sessionmaker[AsyncSession], scenario: Scenario) -> None:
     async with sessions.begin() as session:
@@ -168,6 +172,8 @@ def find_problems(scenario: Scenario, run: Run, bookings: list[Booking]) -> list
     for reply in run.replies:
         if re.search(r"[*#`]|[\U0001f000-\U0001faff]", reply):
             problems.append("markdown or emoji in a reply")
+        if claims_to_hold_slot(reply):
+            problems.append("said that an unsaved slot is held")
         if detect_language(reply, scenario.language) != scenario.language:
             problems.append("reply in the wrong language")
         if wrong_years := set(re.findall(r"\b20\d\d\b", reply)) - {f"{NOW:%Y}"}:
@@ -324,4 +330,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    hide_secrets(output=True)
     asyncio.run(main())
