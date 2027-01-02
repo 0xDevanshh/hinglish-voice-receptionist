@@ -5,7 +5,7 @@ from functools import lru_cache
 from anyio import CapacityLimiter, to_thread
 from pwdlib import PasswordHash
 
-MIN_PASSWORD_LENGTH = 12
+MIN_PASSWORD_LENGTH = 9
 MAX_PASSWORD_LENGTH = 128
 
 _hasher = PasswordHash.recommended()  # Argon2id

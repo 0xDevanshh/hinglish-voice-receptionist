@@ -72,13 +72,15 @@ def test_login_limits() -> None:
         limiter.count("someone-else")
 
 
-@pytest.mark.parametrize(
-    "password", ["short-pass1", "x" * 129, "aaaaaaaaaaaaaa", "a@clinic.test-123"]
-)
+@pytest.mark.parametrize("password", ["8-chars!", "x" * 129, "aaaaaaaaaaaaaa", "a@clinic.test-123"])
 def test_weak_passwords_are_refused(password: str) -> None:
     with pytest.raises(PasswordNotAllowed) as problem:
         check_password_rules(password, "a@clinic.test")
     assert password not in str(problem.value)
+
+
+def test_nine_characters_are_enough() -> None:
+    check_password_rules("9-chars-x", "a@clinic.test")
 
 
 @pytest.mark.parametrize(
