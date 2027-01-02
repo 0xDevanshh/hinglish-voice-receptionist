@@ -19,8 +19,8 @@ from app.booking.service import CLINIC_TIMEZONE
 from app.llm.base import LLMRateLimited, LLMReply, LLMTimeout, ToolCall
 from app.models import Appointment, AppointmentStatus, Doctor
 from app.staff import reports
-from tests.dashboard import add_patient
-from tests.fake_clinic import PATIENT
+from tests.dashboard import add_patient, choice_of
+from tests.fake_clinic import PATIENT, VERMA
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = pytest.mark.anyio
@@ -34,13 +34,19 @@ class Chat:
     """One patient talking to the agent."""
 
     def __init__(
-        self, open_session: Callable[[], AsyncSession], patient: Patient = PATIENT
+        self,
+        open_session: Callable[[], AsyncSession],
+        patient: Patient = PATIENT,
+        doctor: Doctor = VERMA,
     ) -> None:
         self.llm = FakeLLM()
         self.conversation = Conversation(patient)
+        self._choice = choice_of(doctor)
         self._agent = Receptionist(self.llm, open_session, clock=lambda: NOW)
 
     async def send(self, text: str, *steps: object) -> str:
+        if self.conversation.choice.doctor is None:  # These tests start after choosing one
+            self.conversation.choice = self._choice
         self.llm.add(*steps)
         reply = await self._agent.reply(self.conversation, text)
         assert not self.llm.steps, "The agent did not use every step"
@@ -57,13 +63,12 @@ def offline_chat() -> Chat:
 
 
 @pytest.fixture
-async def chat(sessions: async_sessionmaker[AsyncSession]) -> Chat:
-    return Chat(sessions, replace(PATIENT, id=await add_patient(sessions)))
+async def chat(sessions: async_sessionmaker[AsyncSession], doctor: Doctor) -> Chat:
+    return Chat(sessions, replace(PATIENT, id=await add_patient(sessions)), doctor)
 
 
 def prepare(doctor: Doctor, time: str = "10:00", **changes: object) -> LLMReply:
     details = {
-        "doctor_id": doctor.id,
         "date": "2030-01-08",
         "time": time,
         "patient_name": "Asha",
@@ -124,10 +129,10 @@ async def test_current_time_is_sent_every_turn(offline_chat: Chat) -> None:
         ("get_free_slots", "not json", {"error": "invalid_arguments", "fields": ["arguments"]}),
         (
             "get_free_slots",
-            '{"doctor_id": "x", "date": "kal"}',
-            {"error": "invalid_arguments", "fields": ["date", "doctor_id"]},
+            '{"after": "x", "date": "kal"}',
+            {"error": "invalid_arguments", "fields": ["after", "date"]},
         ),
-        ("list_doctors", '{"extra": 1}', {"error": "invalid_arguments", "fields": ["extra"]}),
+        ("choose_doctor", '{"extra": 1}', {"error": "invalid_arguments", "fields": ["extra"]}),
     ],
 )
 async def test_bad_tool_calls_become_results(
@@ -207,7 +212,7 @@ async def test_slot_claim_is_removed_if_the_model_repeats_it(offline_chat: Chat)
 
 
 async def test_lookup_failure_is_reported(offline_chat: Chat) -> None:
-    await offline_chat.send("Doctor?", call("list_doctors"), say("Maaf kijiye"))
+    await offline_chat.send("Doctor?", call("choose_doctor"), say("Maaf kijiye"))
 
     assert offline_chat.llm.last_result()["error"] == "database_unavailable"
     assert "hidden-value" not in json.dumps(offline_chat.conversation.messages)
@@ -246,10 +251,11 @@ async def test_doctor_and_slot_results(
     chat: Chat, sessions: async_sessionmaker[AsyncSession], doctor: Doctor
 ) -> None:
     await book_directly(sessions, doctor, 10)
-    slots = {"doctor_id": doctor.id, "date": "2030-01-08"}
+    slots = {"date": "2030-01-08"}
 
-    await chat.send("Doctor?", call("list_doctors"), say("Ji"))
-    [listed] = chat.llm.last_result()["doctors"]
+    await chat.send("Doctor?", call("choose_doctor"), say("Ji"))
+    listed = chat.llm.last_result()
+    assert listed["chosen"]["doctor"] == "Dr. Test"
     assert listed["working_hours"]["Sunday"] == ["10:00-12:00", "14:00-15:00"]
     assert listed["next_working_dates_after_today"][0] == "Tuesday, 8 January 2030"
 
@@ -277,7 +283,7 @@ async def test_booking_needs_confirmation_and_happens_once(
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="app")
 
-    read_back = await chat.send(DETAILS, call("list_doctors"), prepare(doctor))
+    read_back = await chat.send(DETAILS, call("choose_doctor"), prepare(doctor))
 
     assert "Tuesday, 8 January 2030 ko subah 10 baje" in read_back
     assert "98765 43210" in read_back
@@ -409,8 +415,8 @@ async def test_source_and_history_are_saved(
     await chat.send("Haan", call("confirm_pending_action"))
 
     async with sessions() as session:
-        [appointment] = (await reports.list_appointments(session)).items
-        [event] = (await reports.list_events(session)).items
+        [appointment] = (await reports.list_appointments(session, doctor.department_id)).items
+        [event] = (await reports.list_events(session, doctor.department_id)).items
     assert appointment.source == source
     assert (event.actor, event.action, event.staff_user_id) == (source, "booked", None)
 
@@ -525,7 +531,7 @@ async def test_two_patients_confirming_the_same_slot(
     sessions: async_sessionmaker[AsyncSession], doctor: Doctor
 ) -> None:
     chats = [
-        Chat(sessions, Patient(phone, id=await add_patient(sessions, phone)))
+        Chat(sessions, Patient(phone, id=await add_patient(sessions, phone)), doctor)
         for phone in (f"+91{PHONE}", "+919000000002")
     ]
     for chat in chats:

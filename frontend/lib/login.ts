@@ -5,7 +5,7 @@ export const CALL_PANEL = "/#call";
 
 const LOGIN_PAGES: Record<LoginKind, string> = {
   patient: "/login",
-  staff: "/staff/login",
+  staff: "/staff",
 };
 
 /** The only pages a login may lead to. The first one is the default. */

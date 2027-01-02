@@ -20,8 +20,8 @@ export default async function PatientPage() {
           <Link href={CALL_PANEL} className="font-medium text-primary underline underline-offset-4">
             call the receptionist
           </Link>{" "}
-          and give your mobile number and PIN. If a booking is missing, please ask the clinic’s
-          staff.
+          and give your mobile number and PIN. If a booking is missing, please contact the
+          clinic.
         </span>
       </p>
       <MyAppointments {...appointments} />

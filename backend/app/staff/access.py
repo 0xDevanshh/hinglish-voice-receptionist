@@ -1,5 +1,7 @@
 """Checks every staff request: the login, the role and where the request came from.
 
+The returned user also holds the department, which limits everything they can see or change.
+
 The cookie and CSRF helpers are also used for patients."""
 
 from datetime import timedelta
@@ -76,7 +78,7 @@ async def require_user(
     response: Response,
     session: Annotated[AsyncSession, Depends(get_read_session)],
 ) -> StaffUser:
-    """Any logged-in user."""
+    """Any logged-in user. They always have a department."""
     check_same_site(request)
     response.headers["Cache-Control"] = "no-store"  # Private data must never be cached.
     token = read_cookie(request, STAFF_COOKIE)
@@ -91,7 +93,7 @@ CurrentUser = Annotated[StaffUser, Depends(require_user)]
 
 
 async def require_staff(user: CurrentUser) -> StaffUser:
-    """Only users who may change appointments and see patient details."""
+    """Only users who may change appointments and see full patient details."""
     if user.role != StaffRole.STAFF:
         raise NotAllowed
     return user

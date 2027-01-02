@@ -1,4 +1,4 @@
-"""HTTP endpoints for patients: their login, their own appointments, and the public doctors."""
+"""HTTP endpoints for patients: login, their own appointments, and the public hospital list."""
 
 import logging
 from datetime import UTC, datetime
@@ -48,7 +48,21 @@ class PublicDoctorOut(BaseModel):
     schedule: list[PeriodOut]
 
 
+class PublicDepartmentOut(BaseModel):
+    id: int
+    name: str
+    doctors: list[PublicDoctorOut]
+
+
+class PublicHospitalOut(BaseModel):
+    id: int
+    name: str
+    departments: list[PublicDepartmentOut]
+
+
 class BookingOut(BaseModel):
+    hospital: str
+    department: str
     doctor_name: str
     speciality: str
     start_time: ClinicDatetime
@@ -63,19 +77,36 @@ class MyAppointmentsOut(BaseModel):
     cancelled: list[BookingOut]
 
 
-@router.get("/public/doctors")
-async def list_doctors(session: ReadSession) -> list[PublicDoctorOut]:
-    """Open to everyone, for the home page. It has no IDs, slots or patient details."""
-    doctors = await service.list_doctors(session)
+@router.get("/public/hospitals")
+async def list_hospitals(session: ReadSession) -> list[PublicHospitalOut]:
+    """Open to everyone, for the home page and the staff login form.
+
+    It has no slots, doctor IDs or patient details. Knowing a department's ID gives no access.
+    """
+    doctors: dict[int, list[PublicDoctorOut]] = {}
     hours = await service.get_weekly_hours(session)
-    return [
-        PublicDoctorOut(
-            name=plain_doctor_name(doctor.name),
-            speciality=doctor.speciality,
-            schedule=[show_period(period) for period in hours.get(doctor.id, [])],
+    for doctor in await service.list_doctors(session):
+        doctors.setdefault(doctor.department_id, []).append(
+            PublicDoctorOut(
+                name=plain_doctor_name(doctor.name),
+                speciality=doctor.speciality,
+                schedule=[show_period(period) for period in hours.get(doctor.id, [])],
+            )
         )
-        for doctor in doctors
-    ]
+    hospitals: dict[int, PublicHospitalOut] = {}
+    for department in await service.list_departments(session):
+        hospital = hospitals.setdefault(
+            department.hospital_id,
+            PublicHospitalOut(
+                id=department.hospital_id, name=department.hospital.name, departments=[]
+            ),
+        )
+        hospital.departments.append(
+            PublicDepartmentOut(
+                id=department.id, name=department.name, doctors=doctors.get(department.id, [])
+            )
+        )
+    return list(hospitals.values())
 
 
 @router.post("/patient/auth/login", dependencies=[SameSite])
@@ -132,7 +163,10 @@ async def my_appointments(patient: CurrentPatient, session: ReadSession) -> MyAp
 
 
 def _show_booking(appointment: Appointment) -> BookingOut:
+    department = appointment.doctor.department
     return BookingOut(
+        hospital=department.hospital.name,
+        department=department.name,
         doctor_name=plain_doctor_name(appointment.doctor.name),
         speciality=appointment.doctor.speciality,
         start_time=appointment.start_time,

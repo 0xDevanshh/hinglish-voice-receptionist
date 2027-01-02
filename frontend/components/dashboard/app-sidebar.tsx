@@ -3,6 +3,7 @@
 import { HeartPulse } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import type { ReactNode } from "react";
 import { NAVIGATION } from "@/components/dashboard/navigation";
 import {
   Sidebar,
@@ -15,9 +16,9 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { CLINIC_NAME } from "@/lib/clinic";
 
-export function AppSidebar() {
+/** `children` names the department and hospital at the top. */
+export function AppSidebar({ children }: { children: ReactNode }) {
   const path = usePathname();
   const { setOpenMobile } = useSidebar();
 
@@ -28,9 +29,9 @@ export function AppSidebar() {
           <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
             <HeartPulse aria-hidden className="size-5" />
           </span>
-          <span className="truncate font-semibold group-data-[collapsible=icon]:hidden">
-            {CLINIC_NAME}
-          </span>
+          <div className="min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
+            {children}
+          </div>
         </div>
       </SidebarHeader>
       <SidebarContent>

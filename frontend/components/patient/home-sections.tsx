@@ -9,7 +9,7 @@ const STEPS: { icon: LucideIcon; title: string; text: string }[] = [
   {
     icon: MessagesSquare,
     title: "Say what you need",
-    text: "Tell us the doctor, day and time in Hinglish, Hindi or English. Then choose a 4-digit PIN, which keeps your appointments private.",
+    text: "Tell us the hospital, department, doctor, day and time in Hinglish, Hindi or English. Then choose a 4-digit PIN, which keeps your appointments private.",
   },
   {
     icon: ClipboardCheck,
@@ -19,11 +19,11 @@ const STEPS: { icon: LucideIcon; title: string; text: string }[] = [
 ];
 
 const PHRASES = [
-  "Mujhe kal subah ki appointment chahiye",
-  "Skin doctor kab available hain?",
+  "City Hospital mein cardiology ka appointment chahiye",
+  "Lotus Hospital mein bachchon ke doctor kab available hain?",
   "Meri appointment Friday ko shift kar dijiye",
   "मुझे अपनी appointment cancel करनी है",
-  "I would like to see a dentist this week",
+  "I would like to see a doctor at Sunrise Hospital this week",
 ];
 
 export function HowItWorks() {

@@ -33,16 +33,21 @@ export function UserMenu({ user }: { user: User }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="icon" className="size-9 rounded-full">
+        <Button
+          variant="outline"
+          aria-label={`${user.name}, your account`}
+          className="h-9 min-w-9 rounded-full px-2.5"
+        >
           <UserRound aria-hidden />
-          <span className="sr-only">Your account</span>
+          <span className="hidden max-w-40 truncate md:inline">{user.name}</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-64">
         <DropdownMenuLabel>
           <span className="block truncate text-sm font-medium text-foreground">
-            {user.email}
+            {user.name}
           </span>
+          <span className="block truncate font-normal">{user.email}</span>
           <span className="block font-normal">{ROLES[user.role]}</span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />

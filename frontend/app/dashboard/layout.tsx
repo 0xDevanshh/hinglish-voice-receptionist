@@ -27,7 +27,11 @@ export default function DashboardLayout({ children }: LayoutProps<"/dashboard">)
         >
           Skip to content
         </a>
-        <AppSidebar />
+        <AppSidebar>
+          <Suspense fallback={<Skeleton className="h-9 w-32" />}>
+            <MyDepartment />
+          </Suspense>
+        </AppSidebar>
         <SidebarInset className="min-w-0">
           <header className="sticky top-0 z-10 flex h-16 items-center gap-2 border-b bg-card px-3 sm:gap-3 sm:px-6">
             <SidebarTrigger className="size-9" />
@@ -57,6 +61,16 @@ async function Today() {
     <p className="truncate text-xs text-muted-foreground">
       {formatDate(clinicDate(new Date()))}
     </p>
+  );
+}
+
+async function MyDepartment() {
+  const user = await findUser().catch(() => null);
+  return (
+    <>
+      <span className="block truncate font-semibold">{user?.department}</span>
+      <span className="block truncate text-xs text-muted-foreground">{user?.hospital}</span>
+    </>
   );
 }
 

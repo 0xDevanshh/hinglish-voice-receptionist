@@ -351,7 +351,6 @@ async def test_phone_number_can_change_while_we_wait_for_the_pin(
 
     other = call(
         "prepare_booking",
-        doctor_id=1,
         date="2030-01-08",
         time="10:00",
         patient_name="पूजा",

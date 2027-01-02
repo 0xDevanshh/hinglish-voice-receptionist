@@ -15,7 +15,7 @@ from tests.dashboard import make_client
 # Patients need these, and the login itself. Everything else needs a login.
 OPEN = {
     ("get", "/health"),
-    ("get", "/public/doctors"),
+    ("get", "/public/hospitals"),
     ("post", "/voice/calls"),
     ("post", "/auth/login"),
     ("post", "/auth/logout"),
@@ -51,7 +51,7 @@ async def test_invalid_request_does_not_repeat_the_password() -> None:
         response = await client.post("/auth/login", json={"password": "hidden-value"})
 
     assert response.status_code == 422
-    assert response.json()["fields"] == ["email"]
+    assert response.json()["fields"] == ["department_id", "email", "hospital_id"]
     assert "hidden-value" not in response.text
 
 
@@ -83,11 +83,16 @@ def test_weak_passwords_are_refused(password: str) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    [["create", "--role", "staff"], ["reset-password"]],
+    [
+        ["app.staff.users", "create"],
+        ["app.staff.users", "assign"],
+        ["app.staff.users", "reset-password"],
+        ["app.patients.reset_pin"],
+    ],
 )
-def test_commands_refuse_a_password_that_is_not_typed(command: list[str]) -> None:
+def test_commands_need_a_terminal(command: list[str]) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "app.staff.users", *command],
+        [sys.executable, "-m", *command],
         input="a@clinic.test\nsome-password-1\nsome-password-1\n",
         capture_output=True,
         text=True,
@@ -100,7 +105,7 @@ def test_commands_refuse_a_password_that_is_not_typed(command: list[str]) -> Non
 
 def test_commands_have_no_password_option() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "app.staff.users", "create", "--role", "staff", "--password", "x"],
+        [sys.executable, "-m", "app.staff.users", "create", "--password", "x"],
         capture_output=True,
         text=True,
     )

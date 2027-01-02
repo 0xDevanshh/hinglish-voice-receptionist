@@ -10,16 +10,32 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
 from app.models import StaffRole, StaffSession, StaffUser
-from app.staff import accounts
+from app.staff import accounts, users
 from app.staff.accounts import AccountProblem
 from app.staff.errors import LoginFailed
 from app.staff.limits import ATTEMPTS_PER_EMAIL
 from app.staff.login_api import get_login_limiter
-from tests.dashboard import HEADERS, PASSWORD, add_user, log_in, make_client
+from tests.dashboard import (
+    DEPARTMENT,
+    HEADERS,
+    HOSPITAL,
+    PASSWORD,
+    add_department,
+    add_user,
+    log_in,
+    make_client,
+)
 
 pytestmark = [pytest.mark.anyio, pytest.mark.db]
 
 EMAIL = "staff@clinic.test"
+ME = {
+    "name": "Test Person",
+    "email": EMAIL,
+    "role": "staff",
+    "hospital": HOSPITAL,
+    "department": DEPARTMENT,
+}
 Sessions = async_sessionmaker[AsyncSession]
 
 
@@ -36,6 +52,11 @@ async def is_logged_in(client: AsyncClient) -> bool:
     return status == 200
 
 
+async def place(sessions: Sessions) -> dict[str, int]:
+    department = await add_department(sessions)
+    return {"hospital_id": department.hospital_id, "department_id": department.id}
+
+
 async def count_sessions(sessions: Sessions) -> int:
     async with sessions() as session:
         return await session.scalar(select(func.count()).select_from(StaffSession))
@@ -47,11 +68,11 @@ async def test_login_and_logout(
     caplog.set_level(logging.DEBUG)
     response = await log_in(client, "  Staff@Clinic.TEST ")
 
-    assert response.json() == {"email": EMAIL, "role": "staff"}
+    assert response.json() == ME
     cookie = response.headers["set-cookie"]
     assert "HttpOnly" in cookie and "SameSite=lax" in cookie and "Path=/" in cookie
     me = await client.get("/auth/me")
-    assert me.json() == {"email": EMAIL, "role": "staff"}
+    assert me.json() == ME
     assert me.headers["cache-control"] == "no-store"
 
     token = client.cookies["staff_session"]
@@ -71,20 +92,102 @@ async def test_login_and_logout(
 
 async def test_every_failed_login_looks_the_same(client: AsyncClient, sessions: Sessions) -> None:
     await add_user(sessions, StaffRole.STAFF, "inactive@clinic.test")
+    await add_user(sessions, StaffRole.STAFF, "unassigned@clinic.test")
+    await add_department(sessions, HOSPITAL, "Cardiology")
+    await add_department(sessions, "Lotus Hospital", DEPARTMENT)
+    await add_department(sessions, "Lotus Hospital", "Cardiology")
     async with sessions.begin() as session:
         await session.execute(
             update(StaffUser).where(StaffUser.email.startswith("inactive")).values(active=False)
         )
+        await session.execute(
+            update(StaffUser)
+            .where(StaffUser.email.startswith("unassigned"))
+            .values(department_id=None)
+        )
+    hospitals = (await client.get("/public/hospitals")).json()
+    right = {
+        "hospital_id": hospitals[0]["id"],
+        "department_id": hospitals[0]["departments"][0]["id"],
+        "email": EMAIL,
+        "password": PASSWORD,
+    }
+    other = hospitals[1]
+    mixed = [
+        {"hospital_id": other["id"]},  # The department belongs to another hospital
+        {"department_id": other["departments"][0]["id"]},
+        {"hospital_id": 999_999},
+        {"department_id": 999_999},
+    ]
 
     answers = [
         await log_in(client, EMAIL, "wrong-password-1"),
         await log_in(client, "nobody@clinic.test"),
         await log_in(client, "inactive@clinic.test"),
+        await log_in(client, "unassigned@clinic.test"),
+        await log_in(client, EMAIL, department="Cardiology"),
+        await log_in(client, EMAIL, hospital="Lotus Hospital"),
+        await log_in(client, EMAIL, hospital="Lotus Hospital", department="Cardiology"),
     ]
+    get_login_limiter.cache_clear()
+    answers += [await client.post("/auth/login", json=right | change) for change in mixed]
 
     assert {answer.status_code for answer in answers} == {401}
     assert len({answer.text for answer in answers}) == 1
     assert not any("set-cookie" in answer.headers for answer in answers)
+    get_login_limiter.cache_clear()
+    assert (await client.post("/auth/login", json=right)).status_code == 200
+
+
+async def test_assigning_a_user_logs_them_out_and_moves_them(
+    client: AsyncClient, sessions: Sessions
+) -> None:
+    """Also how users from before departments existed get their name and department."""
+    await log_in(client, EMAIL)
+    async with sessions.begin() as session:
+        await session.execute(update(StaffUser).values(department_id=None, name=None))
+    assert not await is_logged_in(client)  # Without a department, an old login stops working
+    lotus = await add_department(sessions, "Lotus Hospital", "Cardiology")
+
+    async with sessions() as session:
+        with pytest.raises(AccountProblem, match="name"):
+            await accounts.assign_department(session, EMAIL, lotus.id)
+    async with sessions() as session:
+        _, ended = await accounts.assign_department(session, EMAIL, lotus.id, name=" Asha  Rao ")
+
+    assert ended == 1
+    assert (await log_in(client, EMAIL)).status_code == 401
+    response = await log_in(client, EMAIL, hospital="Lotus Hospital", department="Cardiology")
+    assert response.json() == ME | {
+        "name": "Asha Rao",
+        "hospital": "Lotus Hospital",
+        "department": "Cardiology",
+    }
+
+
+async def test_create_command_asks_for_everything(
+    sessions: Sessions, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    await add_department(sessions)
+    await add_department(sessions, "Lotus Hospital", "Cardiology")
+    await add_department(sessions, "Lotus Hospital", "Paediatrics")
+    typed = iter(["Meera Rao", "meera@clinic.test", "2", "1", "2"])
+    monkeypatch.setattr("builtins.input", lambda _: next(typed))
+    monkeypatch.setattr(users.getpass, "getpass", lambda _: PASSWORD)
+
+    async with sessions() as session:
+        done = await users._run("create", session)
+
+    assert done == "Created a viewer user in Cardiology, Lotus Hospital."
+    assert PASSWORD not in capsys.readouterr().out
+    async with sessions() as session:
+        user = await session.scalar(select(StaffUser))
+    assert (user.name, user.role, user.department.name) == ("Meera Rao", "viewer", "Cardiology")
+    for answer in ("0", "3", "x", ""):
+        monkeypatch.setattr("builtins.input", lambda _, answer=answer: answer)
+        async with sessions() as session:
+            with pytest.raises(AccountProblem, match="not in the list"):
+                await users.ask_for_department(session)
 
 
 async def test_deactivating_a_user_ends_access(client: AsyncClient, sessions: Sessions) -> None:
@@ -97,7 +200,7 @@ async def test_deactivating_a_user_ends_access(client: AsyncClient, sessions: Se
 
 async def test_sessions_expire(client: AsyncClient, sessions: Sessions) -> None:
     async with sessions() as session:
-        _, token = await accounts.log_in(session, EMAIL, PASSWORD)
+        _, token = await accounts.log_in(session, EMAIL, PASSWORD, **await place(sessions))
     now = datetime.now(UTC)
 
     async def found_after(minutes: float, *, active_use: bool = True) -> bool:
@@ -161,7 +264,7 @@ async def test_reset_during_a_login_wins(
     monkeypatch.setattr(accounts, "verify_password", verify_then_reset)
     async with sessions() as session:
         with pytest.raises(LoginFailed):
-            await accounts.log_in(session, EMAIL, PASSWORD)
+            await accounts.log_in(session, EMAIL, PASSWORD, **await place(sessions))
     assert await count_sessions(sessions) == 0
 
 
@@ -187,7 +290,7 @@ async def test_requests_from_other_websites_are_rejected(
     client.headers = sent
 
     for path in ("/auth/login", "/auth/logout", "/appointments", "/appointments/search"):
-        response = await client.post(path, json={"email": EMAIL, "password": PASSWORD})
+        response = await client.post(path, json={})
         assert (response.status_code, response.json()["error"]) == (403, "cross_site_request")
     assert await count_sessions(sessions) == 1
 
@@ -205,9 +308,8 @@ async def test_cookie_is_secure_in_production(
 
 async def test_demo_login_is_only_a_viewer(client: AsyncClient, sessions: Sessions) -> None:
     async with sessions() as session:
-        await accounts.create_demo_viewer(session)
-    body = {"email": accounts.DEMO_EMAIL, "password": accounts.DEMO_PASSWORD}
-    response = await client.post("/auth/login", json=body, headers=HEADERS)
+        await accounts.create_demo_viewer(session, (await place(sessions))["department_id"])
+    response = await log_in(client, accounts.DEMO_EMAIL, accounts.DEMO_PASSWORD)
     assert response.status_code == 200
     assert response.json()["role"] == "viewer"
     response = await client.post("/appointments/1/cancel", headers=HEADERS)

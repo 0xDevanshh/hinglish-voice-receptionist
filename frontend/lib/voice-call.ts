@@ -3,7 +3,13 @@ import { API_URL } from "@/lib/api";
 export type CallState = "connecting" | "listening" | "thinking" | "speaking";
 
 /** Sent only after the booking is in the database. */
-export type SavedBooking = { id: string; doctor: string; start_time: string };
+export type SavedBooking = {
+  id: string;
+  hospital: string;
+  department: string;
+  doctor: string;
+  start_time: string;
+};
 
 /**
  * Whether the receptionist is waiting for the PIN, and the digits it heard so far. With

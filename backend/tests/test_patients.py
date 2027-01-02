@@ -17,7 +17,6 @@ from app.llm.base import LLMReply
 from app.main import app
 from app.models import (
     Appointment,
-    AppointmentEvent,
     AppointmentSource,
     Base,
     Doctor,
@@ -26,8 +25,9 @@ from app.models import (
     StaffRole,
 )
 from app.patients import pins
+from app.staff.accounts import AccountProblem
 from app.staff.errors import PatientLoginFailed, TooManyLogins
-from tests.dashboard import HEADERS, add_user, log_in, make_client
+from tests.dashboard import HEADERS, add_user, choice_of, log_in, make_client
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = [pytest.mark.anyio, pytest.mark.db]
@@ -66,6 +66,8 @@ class VoiceCall:
         self._agent = Receptionist(self.llm, sessions)
 
     async def say(self, words: str, *steps: object) -> str:
+        if self.conversation.choice.doctor is None:  # These calls start after choosing one
+            self.conversation.choice = choice_of(self.doctor)
         self.llm.add(*steps)
         reply = await self._agent.reply(self.conversation, words)
         assert not self.llm.steps, "The agent did not use every step"
@@ -77,7 +79,6 @@ class VoiceCall:
     def prepare(self, phone: str, hour: int, name: str) -> LLMReply:
         return call(
             "prepare_booking",
-            doctor_id=self.doctor.id,
             date=f"{tomorrow():%Y-%m-%d}",
             time=f"{hour}:00",
             patient_name=name,
@@ -306,7 +307,9 @@ async def test_upcoming_past_and_cancelled(
     async with sessions() as session:
         ids = list(await session.scalars(select(Appointment.id).order_by(Appointment.start_time)))
     async with sessions() as session:
-        await service.cancel_appointment(session, appointment_id=ids[1], owner=StaffAccess.ALL)
+        await service.cancel_appointment(
+            session, appointment_id=ids[1], owner=StaffAccess(doctor.department_id)
+        )
     async with sessions.begin() as session:
         past = tomorrow(14) - timedelta(days=7)
         await session.execute(
@@ -478,7 +481,7 @@ async def test_patients_and_staff_cannot_use_each_others_pages(
             response = await browser.request(method, url, **body)
             assert (path, response.status_code) == (path, 401)
             checked += 1
-    assert checked == 12
+    assert checked == 11
     for path in ("/patient/auth/me", "/patient/appointments"):
         assert (await other_browser.get(path)).status_code == 401
     # A cookie of one kind does not work in place of the other.
@@ -494,86 +497,50 @@ async def test_patients_and_staff_cannot_use_each_others_pages(
 # A forgotten PIN
 
 
-async def test_staff_reset_a_forgotten_pin(
-    browser: AsyncClient,
-    other_browser: AsyncClient,
-    sessions: Sessions,
-    doctor: Doctor,
-    caplog: pytest.LogCaptureFixture,
+async def test_reset_command_gives_a_new_pin(
+    browser: AsyncClient, sessions: Sessions, doctor: Doctor, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Only the owner's command can do it. The dashboard has no way to reset a PIN."""
+    assert not any("pin" in path for path in app.openapi()["paths"])
     await VoiceCall(sessions, doctor).book()
     await patient_log_in(browser)
     now = datetime.now(UTC)
     for _ in range(5):
         await try_pin(sessions, OTHER_PIN, now)
-    staff = await add_user(sessions, StaffRole.STAFF)
-    await log_in(other_browser, staff.email)
-    day = {"day": f"{tomorrow():%Y-%m-%d}"}
-    [shown] = (await other_browser.get("/appointments", params=day)).json()["items"]
-    assert shown["can_reset_pin"] is True
 
-    response = await other_browser.post(f"/appointments/{shown['id']}/reset-pin")
+    async with sessions() as session:
+        new_pin = await pins.reset_pin(session, f"+91{ASHA}")
+    async with sessions() as session:
+        with pytest.raises(AccountProblem, match="no patient"):
+            await pins.reset_pin(session, f"+91{RAVI}")
 
-    new_pin = response.json()["pin"]
     assert pins.is_pin(new_pin) and not pins.is_weak(new_pin)
-    assert response.headers["cache-control"] == "no-store"
     assert (await browser.get("/patient/auth/me")).status_code == 401  # Logged out
     if new_pin != PIN:
         assert (await patient_log_in(browser, ASHA, PIN)).status_code == 401
     assert (await patient_log_in(browser, ASHA, new_pin)).status_code == 200  # And unlocked
-    activity = (await other_browser.get("/dashboard/activity")).json()["items"]
-    assert (activity[0]["action"], activity[0]["staff_email"]) == ("pin_reset", staff.email)
-    async with sessions() as session:
-        event = await session.scalar(
-            select(AppointmentEvent).where(AppointmentEvent.action == "pin_reset")
-        )
-    assert event.staff_user_id == staff.id
     assert "pin=" not in caplog.text and f" {new_pin}" not in caplog.text
 
 
-async def test_who_cannot_reset_a_pin(
-    browser: AsyncClient, sessions: Sessions, doctor: Doctor
-) -> None:
-    await VoiceCall(sessions, doctor).book()
-    async with sessions() as session:
-        booked = await session.scalar(select(Appointment.id))
-        pin_hash = await session.scalar(select(Patient.pin_hash))
-    url = f"/appointments/{booked}/reset-pin"
-    assert (await browser.post(url)).status_code == 401
-    await patient_log_in(browser)
-    assert (await browser.post(url)).status_code == 401
-    await log_in(browser, (await add_user(sessions, StaffRole.VIEWER)).email)
-    assert (await browser.post(url)).status_code == 403
-    day = {"day": f"{tomorrow():%Y-%m-%d}"}
-    [shown] = (await browser.get("/appointments", params=day)).json()["items"]
-    assert shown["can_reset_pin"] is False
-    async with sessions() as session:
-        assert await session.scalar(select(Patient.pin_hash)) == pin_hash
-
-    # A booking without a patient has no PIN to reset.
-    await log_in(browser, (await add_user(sessions, StaffRole.STAFF)).email)
-    made = await browser.post(
-        "/appointments",
-        json={
-            "doctor_id": doctor.id,
-            "patient_name": "Walk In",
-            "patient_phone": RAVI,
-            "start_time": tomorrow(14).isoformat(),
-        },
-    )
-    assert made.json()["can_reset_pin"] is False
-    response = await browser.post(f"/appointments/{made.json()['id']}/reset-pin")
-    assert (response.status_code, response.json()["error"]) == (404, "appointment_not_found")
-
-
-async def test_public_doctors_have_only_names_and_timings(
+async def test_public_hospitals_have_only_names_and_timings(
     browser: AsyncClient, sessions: Sessions, doctor: Doctor
 ) -> None:
     async with sessions.begin() as session:
-        session.add(Doctor(name="Dr. Away", speciality="Testing", active=False))
+        session.add(
+            Doctor(
+                name="Dr. Away",
+                speciality="Testing",
+                active=False,
+                department_id=doctor.department_id,
+            )
+        )
 
-    [shown] = (await browser.get("/public/doctors")).json()
+    [hospital] = (await browser.get("/public/hospitals")).json()
 
+    assert set(hospital) == {"id", "name", "departments"}
+    [department] = hospital["departments"]
+    assert set(department) == {"id", "name", "doctors"}
+    [shown] = department["doctors"]
     assert set(shown) == {"name", "speciality", "schedule"}
     assert shown["name"] == "Dr. Test"
     assert len(shown["schedule"]) == 14

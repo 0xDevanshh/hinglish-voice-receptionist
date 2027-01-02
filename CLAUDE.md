@@ -1,6 +1,6 @@
 # Hinglish Voice Receptionist
 
-A browser-based AI receptionist for a clinic. Patients speak in Hinglish to
+A browser-based AI receptionist for a group of hospitals. Patients speak in Hinglish to
 check free slots and to book, reschedule or cancel appointments.
 
 ## Stack
@@ -25,6 +25,8 @@ logic into Next.js.
   voice agent must call these functions, not write their own queries.
 - A partial unique index prevents double booking. Never automatically retry a
   failed booking.
+- Every doctor belongs to a department, and every department to a hospital. Different hospitals
+  have departments with the same name, so always compare IDs, never names.
 - Use fake patient data only.
 
 ## Agent
@@ -38,6 +40,9 @@ logic into Next.js.
 - Code writes the read-back, the PIN questions and the success sentences. The model writes the rest.
 - An action for a date the patient did not ask for needs their agreement first. This
   is enforced in `agent/tools.py` too.
+- `choose_doctor` stores the hospital, department and doctor in the conversation. The model never
+  sends a doctor ID. `agent/names.py` matches names by sound. An unclear name, or one that the
+  patient did not pick, is asked again and never guessed.
 - Log only tool names, results and timings. Never log messages.
 - Every program and script must call `install()` from `app/redaction.py`, or pipe its
   output through `python -m app.redaction`.
@@ -68,17 +73,22 @@ logic into Next.js.
 - Wrong tries are counted in the database, before the PIN is checked. Voice and web share
   the count. Use one message for a wrong number and a wrong PIN.
 - Appointments without a patient are visible to staff only. Never link them by phone number.
+- A PIN opens bookings at every hospital, so staff cannot reset it. Only the user runs
+  `app.patients.reset_pin`.
 - The booking pop-up comes from a server event after the save, never from the transcript.
 
 ## Staff dashboard
 
 - Login and roles live in `backend/app/staff/`, and the backend checks them on every
-  request. Only `/health`, `/public/doctors`, voice calls and the login endpoints
+  request. Only `/health`, `/public/hospitals`, voice calls and the login endpoints
   (`/auth`, `/patient/auth`) may work without a login.
-- Patients log in at `/login`, which never mentions staff. Staff log in at `/staff/login`.
+- Patients log in at `/login`, which never mentions staff. Staff log in at `/staff`.
   Neither login opens the other's pages.
-- `staff` manages appointments. `viewer` sees everything, patient details included, but
-  changes nothing and does not see staff emails.
+- Everyone sees only their own department. It comes from the login session, never from the
+  request. Every new dashboard query must be limited to it, and another department's record must
+  look as if it does not exist.
+- `staff` manages appointments. `viewer` changes nothing, does not see staff emails, and gets
+  patient names and phone numbers masked by the server (`staff/present.py`).
 - The demo login (`create-demo`) is public, so it must stay a viewer. Only it may skip the
   password rules.
 - Never ask for, print or log a password. The user runs the account commands.

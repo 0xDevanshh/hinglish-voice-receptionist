@@ -63,6 +63,9 @@ function BookingItem({ booking, past }: { booking: MyBooking; past: boolean }) {
         <div className="min-w-0">
           <h3 className="font-medium">{booking.doctor_name}</h3>
           <p className="text-sm text-muted-foreground">{booking.speciality}</p>
+          <p className="text-sm">
+            {booking.department}, {booking.hospital}
+          </p>
         </div>
         {past ? (
           <Badge variant="outline">

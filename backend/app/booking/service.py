@@ -10,7 +10,6 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from enum import Enum
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, and_, select
@@ -38,6 +37,7 @@ from app.models import (
     AppointmentEvent,
     AppointmentSource,
     AppointmentStatus,
+    Department,
     Doctor,
     DoctorSchedule,
     Patient,
@@ -55,10 +55,12 @@ class Actor:
     staff_user_id: int | None = None
 
 
-class StaffAccess(Enum):
-    """Passed in place of a patient ID by logged-in staff, who may change any booking."""
+@dataclass(frozen=True)
+class StaffAccess:
+    """Passed in place of a patient ID by logged-in staff, who may change any booking of their
+    own department. Take it from the login, never from the request."""
 
-    ALL = "all"
+    department_id: int
 
 
 @dataclass(frozen=True)
@@ -77,13 +79,22 @@ class DoctorDay:
     free_slots: list[datetime]
 
 
-async def list_doctors(session: AsyncSession) -> list[Doctor]:
-    """Return the doctors who are taking appointments."""
+async def list_departments(session: AsyncSession) -> list[Department]:
+    """Return every department with its hospital, one hospital after the other."""
     async with session.begin():
-        doctors = await session.scalars(
-            select(Doctor).where(Doctor.active).order_by(Doctor.name, Doctor.id)
+        departments = await session.scalars(
+            select(Department).order_by(Department.hospital_id, Department.id)
         )
-        return list(doctors)
+        return list(departments)
+
+
+async def list_doctors(session: AsyncSession, department_id: int | None = None) -> list[Doctor]:
+    """Return the doctors who are taking appointments, in one department or in all of them."""
+    query = select(Doctor).where(Doctor.active).order_by(Doctor.name, Doctor.id)
+    if department_id is not None:
+        query = query.where(Doctor.department_id == department_id)
+    async with session.begin():
+        return list(await session.scalars(query))
 
 
 async def get_weekly_hours(session: AsyncSession) -> dict[int, list[DoctorSchedule]]:
@@ -99,12 +110,20 @@ async def get_weekly_hours(session: AsyncSession) -> dict[int, list[DoctorSchedu
 
 
 async def get_free_slots(
-    session: AsyncSession, doctor_id: int, on_date: date, *, now: datetime | None = None
+    session: AsyncSession,
+    doctor_id: int,
+    on_date: date,
+    *,
+    department_id: int | None = None,
+    now: datetime | None = None,
 ) -> list[datetime]:
-    """Return free start times on a clinic (Asia/Kolkata) date, earliest first."""
+    """Return free start times on a clinic (Asia/Kolkata) date, earliest first.
+
+    With a department_id, a doctor of another department looks as if they did not exist.
+    """
     now = now or datetime.now(UTC)
     async with session.begin():
-        _, periods = await _get_doctor_and_periods(session, doctor_id, on_date)
+        _, periods = await _get_doctor_and_periods(session, doctor_id, on_date, department_id)
         if on_date < now.astimezone(CLINIC_TIMEZONE).date():
             return []
 
@@ -122,11 +141,11 @@ async def get_free_slots(
 
 
 async def get_free_slots_for_all(
-    session: AsyncSession, on_date: date, *, now: datetime | None = None
+    session: AsyncSession, on_date: date, *, department_id: int, now: datetime | None = None
 ) -> list[DoctorDay]:
-    """Return every active doctor with their free start times on a clinic date."""
+    """Return a department's active doctors with their free start times on a clinic date."""
     now = now or datetime.now(UTC)
-    doctors = await list_doctors(session)
+    doctors = await list_doctors(session, department_id)
     hours = await get_weekly_hours(session)
     start, end = day_bounds(on_date)
     async with session.begin():
@@ -135,6 +154,7 @@ async def get_free_slots_for_all(
                 Appointment.status == AppointmentStatus.BOOKED,
                 Appointment.start_time >= start,
                 Appointment.start_time < end,
+                in_department(department_id),
             )
         )
         booked = {(doctor_id, start_time) for doctor_id, start_time in rows}
@@ -159,8 +179,20 @@ def day_bounds(day: date) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
+def in_department(department_id: int) -> ColumnElement[bool]:
+    """Only appointments with a doctor of this department."""
+    if not isinstance(department_id, int):
+        raise TypeError("A department ID is needed")
+    return Appointment.doctor_id.in_(select(Doctor.id).where(Doctor.department_id == department_id))
+
+
 async def check_slot(
-    session: AsyncSession, doctor_id: int, start_time: datetime, *, now: datetime | None = None
+    session: AsyncSession,
+    doctor_id: int,
+    start_time: datetime,
+    *,
+    department_id: int | None = None,
+    now: datetime | None = None,
 ) -> tuple[Doctor, datetime]:
     """Check that a slot looks bookable, without booking it. Return it in clinic time.
 
@@ -169,7 +201,9 @@ async def check_slot(
     now = now or datetime.now(UTC)
     async with session.begin():
         local_date = _check_clock_time(start_time, now).date()
-        doctor, periods = await _get_doctor_and_periods(session, doctor_id, local_date)
+        doctor, periods = await _get_doctor_and_periods(
+            session, doctor_id, local_date, department_id
+        )
         start_time = _check_start_time(start_time, now, _slots_in(periods, local_date))
         taken = await session.scalar(
             select(Appointment.id).where(
@@ -190,6 +224,7 @@ async def book_appointment(
     patient_name: str,
     patient_phone: str,
     start_time: datetime,
+    department_id: int | None = None,
     appointment_id: uuid.UUID | None = None,
     by: Actor = UNKNOWN_ACTOR,
     patient: int | NewPatient | None = None,
@@ -199,13 +234,15 @@ async def book_appointment(
 
     `patient` owns the booking: the ID of someone whose PIN was checked, or a NewPatient, who is
     created with this phone number. Without one, only staff can see the booking.
+
+    With a department_id, the doctor must belong to that department.
     """
     now = now or datetime.now(UTC)
     name = normalize_name(patient_name)
     phone = normalize_phone(patient_phone)
     try:
         async with session.begin():
-            doctor = await _get_active_doctor(session, doctor_id)
+            doctor = await _get_active_doctor(session, doctor_id, department_id)
             start_time = await _validate_start_time(session, doctor_id, start_time, now)
             if isinstance(patient, NewPatient):
                 patient = await _create_patient(session, phone, patient)
@@ -281,7 +318,7 @@ async def reschedule_appointment(
 ) -> Appointment:
     """Move a booking to another time with the same doctor.
 
-    `owner` is the ID of the patient whose PIN was checked, or StaffAccess.ALL for logged-in staff.
+    `owner` is the ID of the patient whose PIN was checked, or the StaffAccess of logged-in staff.
 
     This changes one row in one transaction, so any failure keeps the old booking.
     """
@@ -351,9 +388,11 @@ def _record(
     )
 
 
-async def _get_active_doctor(session: AsyncSession, doctor_id: int) -> Doctor:
+async def _get_active_doctor(
+    session: AsyncSession, doctor_id: int, department_id: int | None
+) -> Doctor:
     doctor = await session.get(Doctor, doctor_id, populate_existing=True)
-    if doctor is None:
+    if doctor is None or department_id not in (None, doctor.department_id):
         raise DoctorNotFound
     if not doctor.active:
         raise DoctorInactive
@@ -363,10 +402,10 @@ async def _get_active_doctor(session: AsyncSession, doctor_id: int) -> Doctor:
 async def _get_active_appointment(
     session: AsyncSession, appointment_id: uuid.UUID, owner: int | StaffAccess, now: datetime
 ) -> Appointment:
-    """Find and lock a booking. Another patient's booking looks as if it did not exist."""
-    query = select(Appointment).where(Appointment.id == appointment_id)
-    if owner is not StaffAccess.ALL:
-        query = query.where(_owned_by(owner))
+    """Find and lock a booking. One that `owner` may not change looks as if it did not exist."""
+    is_staff = isinstance(owner, StaffAccess)
+    allowed = in_department(owner.department_id) if is_staff else _owned_by(owner)
+    query = select(Appointment).where(Appointment.id == appointment_id, allowed)
     appointment = await session.scalar(
         query.with_for_update(of=Appointment).execution_options(populate_existing=True)
     )
@@ -385,7 +424,7 @@ def _owned_by(patient_id: int) -> ColumnElement[bool]:
 
 
 async def _get_doctor_and_periods(
-    session: AsyncSession, doctor_id: int, on_date: date
+    session: AsyncSession, doctor_id: int, on_date: date, department_id: int | None
 ) -> tuple[Doctor, list[DoctorSchedule]]:
     """Get an active doctor and the day's working periods in one trip to the database."""
     rows = await session.execute(
@@ -401,7 +440,7 @@ async def _get_doctor_and_periods(
         .execution_options(populate_existing=True)
     )
     found = rows.all()
-    if not found:
+    if not found or department_id not in (None, found[0][0].department_id):
         raise DoctorNotFound
     doctor = found[0][0]
     if not doctor.active:

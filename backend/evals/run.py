@@ -51,7 +51,7 @@ DEFAULT_MAX_COST = 15.0  # Rupees
 # Rupees for 1 million tokens, without GST. Cached input is counted at the full price, so
 # the real cost can only be lower: https://docs.sarvam.ai/api/getting-started/pricing
 PRICE_INPUT, PRICE_OUTPUT = 29.28, 73.2
-ESTIMATED_REQUESTS, ESTIMATED_INPUT, ESTIMATED_OUTPUT = 130, 2600, 80
+ESTIMATED_REQUESTS, ESTIMATED_INPUT, ESTIMATED_OUTPUT = 160, 3200, 80
 
 
 class LimitReached(LLMError):

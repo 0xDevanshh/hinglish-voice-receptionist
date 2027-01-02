@@ -60,8 +60,8 @@ async function PatientLogin({ searchParams }: Pick<PageProps<"/login">, "searchP
         </div>
       </LoginForm>
       <p className="text-sm text-muted-foreground">
-        New here? You choose your PIN when you book in a call. If you forgot it, the clinic’s
-        staff can give you a new one.
+        New here? You choose your PIN when you book in a call. If you forgot it, please
+        contact the clinic.
       </p>
     </>
   );

@@ -31,10 +31,10 @@ from app.agent.receptionist import Receptionist
 from app.booking import service
 from app.booking.errors import SlotUnavailable
 from app.booking.service import CLINIC_TIMEZONE
-from app.models import Doctor
 from app.voice.receptionist import PlaybackTracker, VoiceReceptionist, VoiceTimings
 from app.voice.speech import SPEECH_CHARACTERS_PER_SECOND
-from tests.fake_clinic import PATIENT
+from tests.dashboard import choice_of
+from tests.fake_clinic import PATIENT, VERMA
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = pytest.mark.anyio
@@ -92,6 +92,7 @@ class Phone:
             self.agent, on_end=self._end, timings=timings, notify=self._notify
         )
         self.voice.conversation.patient = PATIENT  # Most tests start after the PIN
+        self.voice.conversation.choice = choice_of(VERMA)
         self.speaker = FakeSpeaker()
         self.worker = PipelineWorker(
             Pipeline([self.voice, self.speaker, PlaybackTracker(self.voice)]),
@@ -210,8 +211,8 @@ def clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(saved=[], saving=asyncio.Event(), may_save=asyncio.Event())
     state.may_save.set()
 
-    async def check_slot(_: Any, doctor_id: int, start_time: datetime, *, now: datetime):
-        return Doctor(id=doctor_id, name="Dr. Asha Verma (Demo)"), start_time
+    async def check_slot(_: Any, __: int, start_time: datetime, **___: Any):
+        return VERMA, start_time
 
     async def book(_: Any, **details: Any) -> Any:
         state.saving.set()
@@ -227,7 +228,6 @@ def clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 def prepare(time: str = "10:00") -> Any:
     return call(
         "prepare_booking",
-        doctor_id=1,
         date="2030-01-08",
         time=time,
         patient_name="पूजा",
@@ -368,7 +368,7 @@ async def test_page_is_told_once_and_only_after_the_save(
     [message] = booked_messages(phone)
     assert message["doctor"] == "Dr. Asha Verma"
     assert message["start_time"] == "2030-01-08T10:00:00+05:30"
-    assert set(message) == {"type", "id", "doctor", "start_time"}  # No name or phone number
+    assert set(message) == {"type", "id", "doctor", "department", "hospital", "start_time"}
 
 
 @pytest.mark.parametrize("problem", [SlotUnavailable(), OperationalError("x", {}, Exception())])

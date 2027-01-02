@@ -19,11 +19,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.conversation import (
     ActionKind,
+    Choice,
     Conversation,
     FoundAppointment,
     Patient,
     PendingAction,
     PinStep,
+    Place,
     Reply,
     SavedBooking,
 )
@@ -37,6 +39,7 @@ from app.agent.language import (
     say_day,
     say_phone,
 )
+from app.agent.names import find_name, was_chosen
 from app.booking import service
 from app.booking.errors import (
     AppointmentNotActive,
@@ -51,13 +54,21 @@ from app.booking.errors import (
 from app.booking.service import CLINIC_TIMEZONE
 from app.booking.validation import normalize_name, normalize_phone
 from app.database import DatabaseNotConfigured
-from app.models import Appointment, AppointmentSource, AppointmentStatus, Doctor, DoctorSchedule
+from app.models import (
+    Appointment,
+    AppointmentSource,
+    AppointmentStatus,
+    Department,
+    Doctor,
+    DoctorSchedule,
+)
 from app.timing import milliseconds_since, record_database
 
 logger = logging.getLogger(__name__)
 
 MAX_SLOTS = 3
 MAX_APPOINTMENTS = 5
+MAX_NAMES = 3  # Doctors in one spoken list
 LOOKUP_TIMEOUT_SECONDS = 6
 LOOKUP_ATTEMPTS = 2
 SAVE_TIMEOUT_SECONDS = 10
@@ -65,8 +76,14 @@ DOCTORS_CACHE_SECONDS = 60
 DATABASE_ERRORS = (SQLAlchemyError, DatabaseNotConfigured, OSError, TimeoutError)
 
 SessionFactory = Callable[[], AsyncSession]
-Clinic = tuple[list[Doctor], dict[int, list[DoctorSchedule]]]
 Result = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Clinic:
+    departments: list[Department]
+    doctors: list[Doctor]
+    hours: dict[int, list[DoctorSchedule]]
 
 
 @dataclass(frozen=True)
@@ -80,7 +97,7 @@ class ToolOutcome:
 ClockTime = Annotated[
     str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$", description="24-hour HH:MM")
 ]
-DoctorId = Annotated[int, Field(ge=1, le=2_147_483_647, description="ID from list_doctors")]
+NameArg = Annotated[str | None, Field(max_length=100)]
 DateArg = Annotated[date, Field(description="YYYY-MM-DD")]
 AppointmentNumber = Annotated[int, Field(description="Number from find_appointments")]
 
@@ -92,18 +109,25 @@ class NoArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ChooseDoctorArgs(NoArgs):
+    hospital: NameArg = Field(None, description="Only if the patient named or picked one")
+    department: NameArg = Field(None, description="Only if the patient named or picked one")
+    doctor: NameArg = Field(None, description="Only if the patient named or picked one")
+
+
 class FreeSlotsArgs(NoArgs):
-    doctor_id: DoctorId
     date: DateArg
     wanted_time: ClockTime | None = Field(
         None, description="The exact HH:MM the patient asked for, if any"
     )
     after: ClockTime | None = Field(None, description="Only slots at or after this HH:MM")
     before: ClockTime | None = Field(None, description="Only slots before this HH:MM")
+    appointment_number: int | None = Field(
+        None, description="Only when moving an appointment: its number from find_appointments"
+    )
 
 
 class PrepareBookingArgs(NoArgs):
-    doctor_id: DoctorId
     date: DateArg
     time: ClockTime
     patient_name: str = Field(max_length=200, description="As the caller said it")
@@ -140,15 +164,17 @@ class Toolbox:
         self._tools: dict[
             str, tuple[type[NoArgs], str, Callable[[Conversation, Any], Awaitable[ToolOutcome]]]
         ] = {
-            "list_doctors": (
-                NoArgs,
-                "List the clinic's doctors with their speciality and weekly working hours.",
-                self._list_doctors,
+            "choose_doctor": (
+                ChooseDoctorArgs,
+                "Save the hospital, department or doctor that the patient chose for a booking, and "
+                "get the names and days to ask about next. Pass every one they have said so far, "
+                "in any order. Without arguments, it lists the hospitals.",
+                self._choose_doctor,
             ),
             "get_free_slots": (
                 FreeSlotsArgs,
-                "Get up to 3 free slots for a doctor on a date. Pass wanted_time to check one "
-                "time. Use after and before for a part of the day, or to see more slots.",
+                "Get up to 3 free slots for the chosen doctor on a date. Pass wanted_time to check "
+                "one time. Use after and before for a part of the day, or to see more slots.",
                 self._get_free_slots,
             ),
             "find_appointments": (
@@ -159,7 +185,8 @@ class Toolbox:
             ),
             "prepare_booking": (
                 PrepareBookingArgs,
-                "Check a new booking and read its details back to the patient. Saves nothing. "
+                "Check a new booking with the chosen doctor and read its details back to the "
+                "patient. Saves nothing. "
                 "The system asks the caller for their PIN first, if it has not yet. "
                 "Call again with new details if the patient changes anything.",
                 self._prepare_booking,
@@ -257,42 +284,121 @@ class Toolbox:
                 attempt += 1
 
     async def load_clinic(self) -> Clinic:
-        """Doctors and working hours, which rarely change, so they are kept for a minute."""
+        """Hospitals, doctors and hours. They rarely change, so they are kept for a minute."""
         if self._clinic and time.monotonic() - self._clinic_loaded_at < DOCTORS_CACHE_SECONDS:
             return self._clinic
 
         async def read(session: AsyncSession) -> Clinic:
-            return await service.list_doctors(session), await service.get_weekly_hours(session)
+            return Clinic(
+                await service.list_departments(session),
+                await service.list_doctors(session),
+                await service.get_weekly_hours(session),
+            )
 
         self._clinic = await self._look_up(read)
         self._clinic_loaded_at = time.monotonic()
         return self._clinic
 
-    async def _list_doctors(self, _: Conversation, __: NoArgs) -> ToolOutcome:
-        doctors, hours = await self.load_clinic()
+    # Choosing the hospital, then the department, then the doctor
+
+    async def _choose_doctor(
+        self, conversation: Conversation, args: ChooseDoctorArgs
+    ) -> ToolOutcome:
+        if blocked := await self._settle_unknown_result(conversation):
+            return blocked
+        clinic = await self.load_clinic()
+        problem = self._choose(conversation, args, clinic)
         return ToolOutcome(
-            {
-                "doctors": [
-                    {
-                        "doctor_id": doctor.id,
-                        "name": plain_doctor_name(doctor.name),
-                        "speciality": doctor.speciality,
-                        "working_hours": _describe_hours(hours.get(doctor.id, [])),
-                        "next_working_dates_after_today": _next_working_dates(
-                            hours.get(doctor.id, []), self._clock()
-                        ),
-                    }
-                    for doctor in doctors
-                ],
-                "note": "Working hours are not free slots. Before you offer or suggest any time, "
-                "call get_free_slots.",
-            }
+            (problem or {}) | _what_is_next(conversation.choice, clinic, self._clock())
         )
 
+    def _choose(
+        self, conversation: Conversation, args: ChooseDoctorArgs, clinic: Clinic
+    ) -> Result | None:
+        """Save each name that is clear. Return the first problem, and keep what came before it."""
+        if args.hospital:
+            hospitals = _hospitals(clinic)
+            found = _pick("hospital", args.hospital, hospitals, conversation)
+            if isinstance(found, dict):
+                return found
+            _set_choice(conversation, hospital=found)
+
+        choice = conversation.choice
+        if choice.hospital:
+            departments = _departments(clinic, choice.hospital)
+            # The patient may have named the department first, and the hospital only now.
+            waiting = choice.wanted_department if choice.department is None else None
+            if args.department or waiting:
+                if args.department:
+                    found = _pick("department", args.department, departments, conversation)
+                else:
+                    same = [d for d in departments if d.name == waiting]
+                    found = same[0] if same else {"error": "no_such_department_here"}
+                if isinstance(found, dict):
+                    return found
+                _set_choice(conversation, hospital=choice.hospital, department=found)
+        elif args.department:
+            # Departments of different hospitals can have the same name, so wait for the hospital.
+            names = list(dict.fromkeys(department.name for department in clinic.departments))
+            options = [Place(number, name) for number, name in enumerate(names)]
+            found = _pick("department", args.department, options, conversation)
+            if isinstance(found, dict):
+                return found
+            conversation.choice = replace(choice, wanted_department=found.name)
+
+        if args.doctor:
+            return self._choose_named_doctor(conversation, args.doctor, clinic)
+        return None
+
+    def _choose_named_doctor(
+        self, conversation: Conversation, said: str, clinic: Clinic
+    ) -> Result | None:
+        """A doctor can only be chosen inside the chosen hospital and department."""
+        choice = conversation.choice
+
+        def fits(doctor: Doctor) -> bool:
+            department = doctor.department
+            return (
+                (choice.hospital is None or department.hospital_id == choice.hospital.id)
+                and (choice.department is None or department.id == choice.department.id)
+                and choice.wanted_department in (None, department.name)
+            )
+
+        here = [doctor for doctor in clinic.doctors if fits(doctor)]
+        found = _pick("doctor", said, [_doctor_place(d) for d in here], conversation)
+        if isinstance(found, dict):
+            if found["error"] == "unknown_name":
+                elsewhere = find_name(said, clinic.doctors, lambda d: plain_doctor_name(d.name))
+                if doctor := elsewhere.found:
+                    return {
+                        "error": "doctor_works_elsewhere",
+                        "message": f"{plain_doctor_name(doctor.name)} works in "
+                        f"{doctor.department.name} at {doctor.department.hospital.name}, not in "
+                        "the chosen place. Tell the patient, and ask if they want to change.",
+                    }
+            return found
+        department = next(d.department for d in here if d.id == found.id)
+        _set_choice(
+            conversation,
+            hospital=Place(department.hospital_id, department.hospital.name),
+            department=Place(department.id, department.name),
+            doctor=found,
+        )
+        return None
+
     async def _get_free_slots(self, conversation: Conversation, args: FreeSlotsArgs) -> ToolOutcome:
+        if args.appointment_number is not None:
+            found = _found(conversation, args.appointment_number)
+            if found is None:
+                return _unknown_appointment_number()
+            doctor_id, department_id = found.doctor_id, found.department_id
+        elif doctor := conversation.choice.doctor:
+            doctor_id, department_id = doctor.id, conversation.choice.department.id
+        else:
+            return _no_doctor_chosen()
         slots = await self._look_up(
             lambda session: service.get_free_slots(
-                session, args.doctor_id, args.date, now=self._clock()
+                session, doctor_id, args.date, department_id=department_id, now=self._clock()
             )
         )
         matching = [
@@ -317,7 +423,7 @@ class Toolbox:
         if not slots:
             _note_unavailable(conversation, args.date)
             result["note"] = (
-                "The doctor is closed or full on this date; see working_hours in list_doctors. "
+                "The doctor is closed or full on this date; choose_doctor shows the working days. "
                 "First tell the patient that, and ask if another date is fine."
             )
         elif not matching:
@@ -349,6 +455,9 @@ class Toolbox:
                 phone=patient.phone,
                 doctor_id=appointment.doctor_id,
                 doctor_name=plain_doctor_name(appointment.doctor.name),
+                department_id=appointment.doctor.department_id,
+                department=appointment.doctor.department.name,
+                hospital=appointment.doctor.department.hospital.name,
                 patient_name=appointment.patient_name,
                 start_time=appointment.start_time.astimezone(CLINIC_TIMEZONE),
             )
@@ -366,8 +475,9 @@ class Toolbox:
                 "appointments": [
                     {
                         "appointment_number": number,
-                        "doctor_id": found.doctor_id,
                         "doctor": found.doctor_name,
+                        "department": found.department,
+                        "hospital": found.hospital,
                         "patient_name": found.patient_name,
                         "when": say_datetime(found.start_time, Language.ENGLISH),
                     }
@@ -383,25 +493,35 @@ class Toolbox:
     ) -> ToolOutcome:
         if blocked := await self._settle_unknown_result(conversation):
             return blocked
+        choice = conversation.choice
+        if choice.doctor is None:
+            return _no_doctor_chosen()
         name = normalize_name(args.patient_name)
         phone = _check_phone(conversation, args.patient_phone)
         start_time = _clinic_time(args.date, args.time)
         try:
             doctor, start_time = await self._look_up(
                 lambda session: service.check_slot(
-                    session, args.doctor_id, start_time, now=self._clock()
+                    session,
+                    choice.doctor.id,
+                    start_time,
+                    department_id=choice.department.id,
+                    now=self._clock(),
                 )
             )
         except (SlotUnavailable, OutsideSchedule, PastTime) as error:
             conversation.pending = None  # The patient no longer wants the earlier details.
-            return await self._explain_slot_error(conversation, error, args.doctor_id, start_time)
+            return await self._explain_slot_error(conversation, error, choice.doctor.id, start_time)
         if question := await self._ask_about_other_date(conversation, doctor, start_time):
             return question
         booking = PendingAction(
             kind=ActionKind.BOOK,
             appointment_id=uuid.uuid4(),
-            doctor_id=doctor.id,
-            doctor_name=plain_doctor_name(doctor.name),
+            doctor_id=choice.doctor.id,
+            doctor_name=choice.doctor.name,
+            department_id=choice.department.id,
+            department=choice.department.name,
+            hospital=choice.hospital.name,
             patient_name=name,
             phone=phone,
             start_time=start_time,
@@ -490,7 +610,7 @@ class Toolbox:
     async def _why_not(self, doctor_id: int, day: date) -> str:
         """Why the date the patient asked for is not being used."""
         try:
-            _, hours = await self.load_clinic()
+            hours = (await self.load_clinic()).hours
             if day.weekday() not in {period.weekday for period in hours.get(doctor_id, [])}:
                 return "closed"
             slots = await self._look_up(
@@ -602,6 +722,7 @@ class Toolbox:
                 session,
                 appointment_id=pending.appointment_id,
                 doctor_id=pending.doctor_id,
+                department_id=pending.department_id,
                 patient_name=pending.patient_name,
                 patient_phone=pending.phone,
                 start_time=pending.start_time,
@@ -654,8 +775,16 @@ class Toolbox:
         conversation.last_completed = pending.kind
         if pending.kind == ActionKind.BOOK:
             conversation.new_bookings.append(
-                SavedBooking(pending.appointment_id, pending.doctor_name, pending.start_time)
+                SavedBooking(
+                    pending.appointment_id,
+                    pending.doctor_name,
+                    pending.department,
+                    pending.hospital,
+                    pending.start_time,
+                )
             )
+            conversation.choice = Choice()  # Another booking may be somewhere else.
+            conversation.names_from = len(conversation.said_by_patient)
         conversation.completed_at = conversation.patient_messages
         conversation.requested_dates = conversation.offered_dates = frozenset()
         return ToolOutcome(
@@ -702,7 +831,7 @@ class Toolbox:
                     session, doctor_id, wanted.date(), now=self._clock()
                 )
             )
-            _, hours = await self.load_clinic()
+            hours = (await self.load_clinic()).hours
         except (BookingError, *DATABASE_ERRORS):
             return ToolOutcome(result)
         closest = sorted(slots, key=lambda slot: abs(slot - wanted))[:MAX_SLOTS]
@@ -767,6 +896,9 @@ def _change(kind: ActionKind, found: FoundAppointment, *, start_time: datetime) 
         appointment_id=found.id,
         doctor_id=found.doctor_id,
         doctor_name=found.doctor_name,
+        department_id=found.department_id,
+        department=found.department,
+        hospital=found.hospital,
         patient_name=found.patient_name,
         phone=found.phone,
         start_time=start_time,
@@ -782,12 +914,135 @@ def _unknown_appointment_number() -> ToolOutcome:
     )
 
 
+def _pick(kind: str, said: str, options: list[Place], conversation: Conversation) -> Place | Result:
+    """Find the option that the patient chose, or say why it is not clear. Never guess."""
+    match = find_name(said, options, lambda place: place.name)
+    if match.found is None and match.close:
+        names = [place.name for place in match.close[:MAX_NAMES]]
+        return {
+            "error": "unclear_name",
+            "message": f"More than one {kind} sounds like this: {', '.join(names)}. Ask which one.",
+        }
+    if match.found is None:
+        return {
+            "error": "unknown_name",
+            "message": f"There is no {kind} with this name here. Say that, and ask which one they "
+            "want.",
+        }
+    choice = conversation.choice
+    if match.found in (choice.hospital, choice.department, choice.doctor):
+        return match.found  # Already chosen
+    names = [place.name for place in options]
+    said_by_patient = conversation.said_by_patient[conversation.names_from :]
+    if not was_chosen(match.found.name, names, said_by_patient, conversation.last_reply):
+        return {
+            "error": "patient_has_not_chosen",
+            "message": f"The patient has not clearly named this {kind}. Do not choose for them: "
+            "ask which one they want.",
+        }
+    return match.found
+
+
+def _set_choice(
+    conversation: Conversation,
+    *,
+    hospital: Place,
+    department: Place | None = None,
+    doctor: Place | None = None,
+) -> None:
+    """Change the choice. A different one clears the later choices and any prepared action."""
+    old = conversation.choice
+    if doctor is None and hospital == old.hospital and department in (None, old.department):
+        return  # Nothing new, so keep the later choices.
+    wanted = old.wanted_department if old.hospital is None and department is None else None
+    new = Choice(hospital, department, doctor, wanted)
+    if new == old:
+        return
+    conversation.choice = new
+    changed_hospital = old.hospital not in (None, hospital)
+    changed_department = department is not None and old.department not in (None, department)
+    if changed_hospital or changed_department:
+        conversation.names_from = len(conversation.said_by_patient) - 1
+    conversation.pending = None
+    if conversation.pin_step and conversation.pin_step.booking:
+        conversation.pin_step = None
+
+
+def _hospitals(clinic: Clinic) -> list[Place]:
+    places = (Place(d.hospital_id, d.hospital.name) for d in clinic.departments)
+    return list(dict.fromkeys(places))
+
+
+def _departments(clinic: Clinic, hospital: Place) -> list[Place]:
+    return [Place(d.id, d.name) for d in clinic.departments if d.hospital_id == hospital.id]
+
+
+def _doctor_place(doctor: Doctor) -> Place:
+    return Place(doctor.id, plain_doctor_name(doctor.name))
+
+
+def _what_is_next(choice: Choice, clinic: Clinic, now: datetime) -> Result:
+    """What is chosen, the one thing to ask for next, and the names or days to say."""
+    chosen = {
+        "hospital": choice.hospital,
+        "department": choice.department,
+        "doctor": choice.doctor,
+    }
+    result: Result = {"chosen": {kind: place.name for kind, place in chosen.items() if place}}
+    if choice.hospital is None:
+        if choice.wanted_department:
+            result["chosen"]["department"] = choice.wanted_department
+        return result | {
+            "ask_for": "hospital",
+            "hospitals": [place.name for place in _hospitals(clinic)],
+        }
+    if choice.department is None:
+        names = [place.name for place in _departments(clinic, choice.hospital)]
+        return result | {"ask_for": "department", "departments": names}
+    if choice.doctor is None:
+        doctors = [d for d in clinic.doctors if d.department_id == choice.department.id]
+        result |= {
+            "ask_for": "doctor",
+            "doctors": [
+                {
+                    "name": plain_doctor_name(doctor.name),
+                    "speciality": doctor.speciality,
+                    "working_days": list(_describe_hours(clinic.hours.get(doctor.id, []))),
+                }
+                for doctor in doctors[:MAX_NAMES]
+            ],
+        }
+        if len(doctors) > MAX_NAMES:
+            others = [plain_doctor_name(doctor.name) for doctor in doctors[MAX_NAMES:]]
+            result["more_doctors_if_asked"] = others
+        return result
+    hours = clinic.hours.get(choice.doctor.id, [])
+    return result | {
+        "ask_for": "day and time, if the patient has not said them",
+        "working_hours": _describe_hours(hours),
+        "next_working_dates_after_today": _next_working_dates(hours, now),
+        "note": "Working hours are not free slots. Before you offer or suggest any time, call "
+        "get_free_slots.",
+    }
+
+
+def _no_doctor_chosen() -> ToolOutcome:
+    return ToolOutcome(
+        {
+            "error": "no_doctor_chosen",
+            "message": "Call choose_doctor first, with what the patient has said.",
+        }
+    )
+
+
 def _say_action(prefix: str, pending: PendingAction, language: Language) -> str:
     return say(
         f"{prefix}_{pending.kind}",
         language,
         patient=pending.patient_name,
         doctor=pending.doctor_name,
+        department=pending.department,
+        hospital=pending.hospital,
         when=say_datetime(pending.start_time, language),
         phone=say_phone(pending.phone),
     )

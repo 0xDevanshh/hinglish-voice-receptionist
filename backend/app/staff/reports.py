@@ -1,4 +1,7 @@
-"""Reads for the dashboard. All days are clinic days (Asia/Kolkata)."""
+"""Reads for the dashboard. All days are clinic days (Asia/Kolkata).
+
+Each one is limited to a single department, which comes from the login.
+"""
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -50,17 +53,22 @@ class DoctorOverview:
     free_slots_today: list[datetime]
 
 
-async def get_summary(session: AsyncSession, *, now: datetime | None = None) -> Summary:
+async def get_summary(
+    session: AsyncSession, department_id: int, *, now: datetime | None = None
+) -> Summary:
     now = now or datetime.now(UTC)
     today = now.astimezone(CLINIC_TIMEZONE).date()
     start, end = day_bounds(today)
     first_day = today - timedelta(days=CHART_DAYS - 1)
-    days = await service.get_free_slots_for_all(session, today, now=now)
+    mine = service.in_department(department_id)
+    days = await service.get_free_slots_for_all(
+        session, today, department_id=department_id, now=now
+    )
 
     async with session.begin():
         statuses = await session.execute(
             select(Appointment.status, func.count())
-            .where(Appointment.start_time >= start, Appointment.start_time < end)
+            .where(mine, Appointment.start_time >= start, Appointment.start_time < end)
             .group_by(Appointment.status)
         )
         by_status = {status: count for status, count in statuses}
@@ -69,6 +77,7 @@ async def get_summary(session: AsyncSession, *, now: datetime | None = None) -> 
             await session.execute(
                 select(made_on, Appointment.source, func.count())
                 .where(
+                    mine,
                     Appointment.created_at >= day_bounds(first_day)[0],
                     Appointment.created_at < end,
                 )
@@ -78,7 +87,11 @@ async def get_summary(session: AsyncSession, *, now: datetime | None = None) -> 
         upcoming = list(
             await session.scalars(
                 select(Appointment)
-                .where(Appointment.status == AppointmentStatus.BOOKED, Appointment.start_time > now)
+                .where(
+                    mine,
+                    Appointment.status == AppointmentStatus.BOOKED,
+                    Appointment.start_time > now,
+                )
                 .order_by(Appointment.start_time, Appointment.id)
                 .limit(UPCOMING)
             )
@@ -105,6 +118,7 @@ async def get_summary(session: AsyncSession, *, now: datetime | None = None) -> 
 
 async def list_appointments(
     session: AsyncSession,
+    department_id: int,
     *,
     day: date | None = None,
     doctor_id: int | None = None,
@@ -113,7 +127,7 @@ async def list_appointments(
     page: int = 1,
 ) -> Page[Appointment]:
     """One page of appointments: one day in time order, or one phone number, newest first."""
-    conditions = []
+    conditions = [service.in_department(department_id)]
     if day is not None:
         start, end = day_bounds(day)
         conditions += [Appointment.start_time >= start, Appointment.start_time < end]
@@ -139,13 +153,22 @@ async def list_appointments(
         return Page(list(items), total or 0)
 
 
-async def list_events(session: AsyncSession, *, page: int = 1) -> Page[AppointmentEvent]:
+async def list_events(
+    session: AsyncSession, department_id: int, *, page: int = 1
+) -> Page[AppointmentEvent]:
     """One page of the history of changes, newest first."""
     async with session.begin():
-        total = await session.scalar(select(func.count()).select_from(AppointmentEvent))
+        mine = service.in_department(department_id)
+        total = await session.scalar(
+            select(func.count())
+            .select_from(AppointmentEvent)
+            .join(AppointmentEvent.appointment)
+            .where(mine)
+        )
         events = await session.scalars(
             select(AppointmentEvent)
             .join(AppointmentEvent.appointment)
+            .where(mine)
             .options(
                 contains_eager(AppointmentEvent.appointment).joinedload(Appointment.doctor),
                 joinedload(AppointmentEvent.staff_user),
@@ -158,11 +181,11 @@ async def list_events(session: AsyncSession, *, page: int = 1) -> Page[Appointme
 
 
 async def get_doctors(
-    session: AsyncSession, *, now: datetime | None = None
+    session: AsyncSession, department_id: int, *, now: datetime | None = None
 ) -> list[DoctorOverview]:
     now = now or datetime.now(UTC)
     days = await service.get_free_slots_for_all(
-        session, now.astimezone(CLINIC_TIMEZONE).date(), now=now
+        session, now.astimezone(CLINIC_TIMEZONE).date(), department_id=department_id, now=now
     )
     hours = await service.get_weekly_hours(session)
     return [

@@ -1,5 +1,12 @@
-/** What the backend sends. Viewers can look at everything but change nothing. */
-export type User = { email: string; role: "staff" | "viewer" };
+/** What the backend sends. Viewers change nothing, and get masked patient details. */
+export type User = {
+  name: string;
+  email: string;
+  role: "staff" | "viewer";
+  /** Everything they see belongs to this one department. The backend enforces it. */
+  hospital: string;
+  department: string;
+};
 
 /** A patient who logged in with this mobile number and a PIN. */
 export type PatientUser = { phone: string };
@@ -18,7 +25,6 @@ export type Appointment = {
   status: Status;
   source: Source;
   can_change: boolean;
-  can_reset_pin: boolean;
 };
 
 export type Page<T> = {
@@ -62,8 +68,16 @@ export type ActivityEvent = {
 /** What anyone may see on the home page. */
 export type PublicDoctor = { name: string; speciality: string; schedule: Period[] };
 
+export type PublicHospital = {
+  id: number;
+  name: string;
+  departments: { id: number; name: string; doctors: PublicDoctor[] }[];
+};
+
 /** One of the patient's own appointments. */
 export type MyBooking = {
+  hospital: string;
+  department: string;
   doctor_name: string;
   speciality: string;
   start_time: string;

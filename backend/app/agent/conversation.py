@@ -25,6 +25,25 @@ class Patient:
 
 
 @dataclass(frozen=True)
+class Place:
+    """A hospital, department or doctor from the database."""
+
+    id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class Choice:
+    """What the patient has chosen for a booking so far. Set only by code, in this order."""
+
+    hospital: Place | None = None
+    department: Place | None = None
+    doctor: Place | None = None
+    # A department they named before the hospital, which decides which one it is.
+    wanted_department: str | None = None
+
+
+@dataclass(frozen=True)
 class FoundAppointment:
     """One of the patient's own appointments, looked up in this conversation."""
 
@@ -32,6 +51,9 @@ class FoundAppointment:
     phone: str
     doctor_id: int
     doctor_name: str
+    department_id: int
+    department: str
+    hospital: str
     patient_name: str
     start_time: datetime
 
@@ -46,6 +68,9 @@ class PendingAction:
     appointment_id: uuid.UUID
     doctor_id: int
     doctor_name: str
+    department_id: int  # Checked again when saving
+    department: str
+    hospital: str
     patient_name: str
     phone: str
     start_time: datetime  # The new time, or the time being cancelled
@@ -77,6 +102,8 @@ class SavedBooking:
 
     id: uuid.UUID
     doctor_name: str
+    department: str
+    hospital: str
     start_time: datetime
 
 
@@ -101,6 +128,10 @@ class Conversation:
     messages: list[Message] = field(default_factory=list)
     patient_messages: int = 0
     language: Language = Language.HINGLISH
+    choice: Choice = Choice()  # For the next booking
+    # Names the patient said before this message no longer count, because they changed their mind
+    # or finished a booking. It is a position in `said_by_patient`.
+    names_from: int = 0
     found: dict[int, FoundAppointment] = field(default_factory=dict)
     pending: PendingAction | None = None
     # Filled only after a save has worked. Whoever shows them to the patient empties the list.
@@ -116,6 +147,15 @@ class Conversation:
     spoken: bool = False  # A voice call, where replies are read aloud
 
     @property
+    def said_by_patient(self) -> list[str]:
+        return [m["content"] for m in self.messages if m["role"] == "user"]
+
+    @property
     def last_patient_message(self) -> str:
-        patient = (m["content"] for m in reversed(self.messages) if m["role"] == "user")
-        return next(patient, "")
+        return next(reversed(self.said_by_patient), "")
+
+    @property
+    def last_reply(self) -> str:
+        """The last thing the patient heard from us."""
+        heard = (m["content"] for m in reversed(self.messages) if m["role"] == "assistant")
+        return next((text for text in heard if text), "")

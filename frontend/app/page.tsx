@@ -42,7 +42,7 @@ export default function Home() {
           <Phrases />
           <section aria-labelledby="doctors-title">
             <h2 id="doctors-title" className="text-xl font-semibold sm:text-2xl">
-              Our doctors
+              Our hospitals and doctors
             </h2>
             <Suspense fallback={<DoctorsLoading />}>
               <OurDoctors />
@@ -54,7 +54,7 @@ export default function Home() {
         <div className="mx-auto flex max-w-6xl flex-col gap-1 px-4 py-6 text-sm text-muted-foreground sm:px-6">
           <p className="font-medium text-foreground">{CLINIC_NAME}</p>
           <p>
-            A demo project. The clinic and its doctors are fictional, and the receptionist
+            A demo project. The hospitals and their doctors are fictional, and the receptionist
             does not give medical advice. All times are Indian Standard Time.
           </p>
         </div>

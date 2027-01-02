@@ -1,5 +1,9 @@
 """HTTP endpoints for the staff dashboard. Every one needs a login.
 
+A user sees and changes only their own department. It always comes from `user.department_id`, which
+is part of the login, and never from the request. Anything in another department looks as if it
+did not exist.
+
 Phone numbers go in request bodies, never in URLs, because URLs end up in logs and history.
 Patients do not use these endpoints. They book by voice, and see their own appointments through
 `app/patients/api.py`.
@@ -29,7 +33,6 @@ from app.booking.errors import (
 from app.booking.service import Actor, StaffAccess
 from app.database import DatabaseNotConfigured, get_read_session, get_session
 from app.models import AppointmentSource, AppointmentStatus, StaffUser
-from app.patients import pins
 from app.staff import reports
 from app.staff.access import CurrentStaff, CurrentUser
 from app.staff.errors import StaffError
@@ -92,28 +95,25 @@ class RescheduleIn(BaseModel):
     new_start_time: AwareDatetime
 
 
-class NewPinOut(BaseModel):
-    pin: str = Field(repr=False)
-
-
-# Any logged-in user. Viewers see patient details too, but cannot change anything.
+# Any logged-in user. Viewers get masked patient details, and cannot change anything.
 
 
 @router.get("/dashboard/summary")
 async def get_summary(user: CurrentUser, session: ReadSession) -> SummaryOut:
-    return show_summary(await reports.get_summary(session), user)
+    return show_summary(await reports.get_summary(session, user.department_id), user)
 
 
 @router.get("/dashboard/doctors")
-async def get_doctor_overviews(_: CurrentUser, session: ReadSession) -> list[DoctorOverviewOut]:
-    return [show_doctor_overview(doctor) for doctor in await reports.get_doctors(session)]
+async def get_doctor_overviews(user: CurrentUser, session: ReadSession) -> list[DoctorOverviewOut]:
+    doctors = await reports.get_doctors(session, user.department_id)
+    return [show_doctor_overview(doctor) for doctor in doctors]
 
 
 @router.get("/dashboard/activity")
 async def get_activity(
     user: CurrentUser, session: ReadSession, page: PageNumber = 1
 ) -> EventPageOut:
-    events = await reports.list_events(session, page=page)
+    events = await reports.list_events(session, user.department_id, page=page)
     return EventPageOut(
         items=[show_event(event, user) for event in events.items],
         total=events.total,
@@ -123,15 +123,16 @@ async def get_activity(
 
 
 @router.get("/doctors")
-async def list_doctors(_: CurrentUser, session: ReadSession) -> list[DoctorOut]:
-    return [show_doctor(doctor) for doctor in await service.list_doctors(session)]
+async def list_doctors(user: CurrentUser, session: ReadSession) -> list[DoctorOut]:
+    doctors = await service.list_doctors(session, user.department_id)
+    return [show_doctor(doctor) for doctor in doctors]
 
 
 @router.get("/doctors/{doctor_id}/slots")
 async def get_free_slots(
-    _: CurrentUser, doctor_id: DoctorId, date: date, session: ReadSession
+    user: CurrentUser, doctor_id: DoctorId, date: date, session: ReadSession
 ) -> FreeSlotsOut:
-    slots = await service.get_free_slots(session, doctor_id, date)
+    slots = await service.get_free_slots(session, doctor_id, date, department_id=user.department_id)
     return FreeSlotsOut(doctor_id=doctor_id, date=date, slots=slots)
 
 
@@ -145,7 +146,7 @@ async def list_appointments(
     page: PageNumber = 1,
 ) -> AppointmentPageOut:
     found = await reports.list_appointments(
-        session, day=day, doctor_id=doctor_id, status=status, page=page
+        session, user.department_id, day=day, doctor_id=doctor_id, status=status, page=page
     )
     return _show_page(found, user, page)
 
@@ -160,6 +161,7 @@ async def search_by_phone(
     """Staff only, because it is used to manage a patient's appointments."""
     found = await reports.list_appointments(
         session,
+        user.department_id,
         phone=body.patient_phone,
         doctor_id=body.doctor_id,
         status=body.status,
@@ -170,7 +172,9 @@ async def search_by_phone(
 
 @router.post("/appointments", status_code=201)
 async def book_appointment(body: BookIn, user: CurrentStaff, session: Session) -> AppointmentOut:
-    appointment = await service.book_appointment(session, **body.model_dump(), by=_actor(user))
+    appointment = await service.book_appointment(
+        session, **body.model_dump(), department_id=user.department_id, by=_actor(user)
+    )
     return show_appointment(appointment, user)
 
 
@@ -181,7 +185,7 @@ async def reschedule_appointment(
     appointment = await service.reschedule_appointment(
         session,
         appointment_id=appointment_id,
-        owner=StaffAccess.ALL,
+        owner=StaffAccess(user.department_id),
         new_start_time=body.new_start_time,
         by=_actor(user),
     )
@@ -193,15 +197,12 @@ async def cancel_appointment(
     appointment_id: uuid.UUID, user: CurrentStaff, session: Session
 ) -> AppointmentOut:
     appointment = await service.cancel_appointment(
-        session, appointment_id=appointment_id, owner=StaffAccess.ALL, by=_actor(user)
+        session,
+        appointment_id=appointment_id,
+        owner=StaffAccess(user.department_id),
+        by=_actor(user),
     )
     return show_appointment(appointment, user)
-
-
-@router.post("/appointments/{appointment_id}/reset-pin")
-async def reset_pin(appointment_id: uuid.UUID, user: CurrentStaff, session: Session) -> NewPinOut:
-    """Give this appointment's patient a new PIN. This is the only time anyone can see it."""
-    return NewPinOut(pin=await pins.reset_pin(session, appointment_id, staff_user_id=user.id))
 
 
 def _actor(user: StaffUser) -> Actor:

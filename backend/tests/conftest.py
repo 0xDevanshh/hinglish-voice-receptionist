@@ -1,6 +1,5 @@
 import os
 from collections.abc import AsyncIterator, Iterator
-from datetime import time
 
 import pytest
 from alembic import command
@@ -13,9 +12,10 @@ os.environ["PIN_SECRET"] = "made-up-and-only-for-these-tests-1234"  # Never the 
 from app.config import get_settings
 from app.database import build_engine, get_read_session, get_session
 from app.main import app
-from app.models import Base, Doctor, DoctorSchedule
+from app.models import Base, Doctor
 from app.redaction import redact
 from app.staff.login_api import get_login_limiter
+from tests.dashboard import add_doctor
 from tests.db_safety import UnsafeTestDatabase, make_alembic_config, temporary_schema
 
 
@@ -81,17 +81,8 @@ async def session(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[A
 
 @pytest.fixture
 async def doctor(sessions: async_sessionmaker[AsyncSession]) -> Doctor:
-    """Works every day, 10:00-12:00 and 14:00-15:00."""
-    async with sessions.begin() as session:
-        doctor = Doctor(name="Dr. Test", speciality="Testing", active=True)
-        session.add(doctor)
-        await session.flush()
-        session.add_all(
-            DoctorSchedule(doctor_id=doctor.id, weekday=weekday, start_time=start, end_time=end)
-            for weekday in range(7)
-            for start, end in [(time(10), time(12)), (time(14), time(15))]
-        )
-    return doctor
+    """Works every day, 10:00-12:00 and 14:00-15:00, in the only department."""
+    return await add_doctor(sessions, "Dr. Test")
 
 
 @pytest.fixture

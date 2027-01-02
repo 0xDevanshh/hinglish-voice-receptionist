@@ -145,7 +145,7 @@ async def test_filters_and_pages(
 
 
 @pytest.mark.db
-async def test_viewer_sees_patient_details_but_changes_nothing(
+async def test_viewer_gets_masked_details_and_changes_nothing(
     viewer: AsyncClient, doctor: Doctor, sessions: Sessions
 ) -> None:
     start = tomorrow_at(10)
@@ -167,10 +167,12 @@ async def test_viewer_sees_patient_details_but_changes_nothing(
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
     [item] = pages[f"/appointments?day={start[:10]}"].json()["items"]
-    assert (item["patient_name"], item["patient_phone"]) == (NAME, f"+91{PHONE}")
+    assert (item["patient_name"], item["patient_phone"]) == ("T••• P•••", "••••• •••10")
     assert item["can_change"] is False
     [event] = pages["/dashboard/activity"].json()["items"]
-    assert (event["actor"], event["patient_name"]) == ("voice", NAME)
+    assert (event["actor"], event["patient_name"]) == ("voice", "T••• P•••")
+    for response in pages.values():  # Not in the raw answers either
+        assert NAME not in response.text and PHONE not in response.text
 
     for path, body in [
         ("/appointments", booking(doctor, start_time=tomorrow_at(11))),
@@ -181,7 +183,7 @@ async def test_viewer_sees_patient_details_but_changes_nothing(
         response = await viewer.post(path, json=body)
         assert (response.status_code, response.json()["error"]) == (403, "not_allowed")
     async with sessions() as session:
-        [unchanged] = (await reports.list_appointments(session)).items
+        [unchanged] = (await reports.list_appointments(session, doctor.department_id)).items
         assert (unchanged.status, unchanged.start_time.isoformat()) == (
             "booked",
             booked.start_time.astimezone(unchanged.start_time.tzinfo).isoformat(),
@@ -217,8 +219,8 @@ async def test_staff_and_voice_want_the_same_slot(
     assert voice_won or isinstance(by_voice, SlotUnavailable)
     assert by_staff.status_code == (409 if voice_won else 201)
     async with sessions() as session:
-        [booked] = (await reports.list_appointments(session)).items
-        history = await reports.list_events(session)
+        [booked] = (await reports.list_appointments(session, doctor.department_id)).items
+        history = await reports.list_events(session, doctor.department_id)
     assert booked.source == ("voice" if voice_won else "staff")
     assert history.total == 1  # The loser leaves nothing in the history
 
@@ -250,7 +252,7 @@ async def test_summary_uses_clinic_days(doctor: Doctor, sessions: Sessions) -> N
 
     async with sessions() as session:
         now = datetime.fromisoformat("2030-01-10 00:45+05:30")  # Still 9 January in UTC
-        summary = await reports.get_summary(session, now=now)
+        summary = await reports.get_summary(session, doctor.department_id, now=now)
 
     assert str(summary.today) == "2030-01-10"
     assert (summary.booked_today, summary.cancelled_today) == (3, 1)

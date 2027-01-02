@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { cache } from "react";
 import { type LoginKind, loginUrl } from "@/lib/login";
-import type { PatientUser, PublicDoctor, User } from "@/lib/types";
+import type { PatientUser, PublicHospital, User } from "@/lib/types";
 
 const BACKEND_URL = process.env.BACKEND_URL || "http://localhost:8000";
 
@@ -58,11 +58,11 @@ export async function getFromBackend<T>(
   return response.json();
 }
 
-/** For the public home page, which must still open when the backend does not answer. */
-export async function getPublicDoctors(): Promise<PublicDoctor[] | null> {
+/** For the public pages, which must still open when the backend does not answer. */
+export async function getPublicHospitals(): Promise<PublicHospital[] | null> {
   await connection(); // Ask for each visit, not once when building.
   try {
-    const response = await fetch(`${BACKEND_URL}/public/doctors`, {
+    const response = await fetch(`${BACKEND_URL}/public/hospitals`, {
       cache: "no-store",
       signal: AbortSignal.timeout(20_000),
     });

@@ -1,4 +1,8 @@
-"""Turns database rows into what a user may see."""
+"""Turns database rows into what a user may see.
+
+Viewers get masked names and phone numbers. That happens here, on the server, so the real ones
+never reach their browser.
+"""
 
 import uuid
 from datetime import UTC, date, datetime, time
@@ -40,7 +44,6 @@ class AppointmentOut(BaseModel):
     status: str
     source: str
     can_change: bool  # Booked, not in the past, and this user may change it
-    can_reset_pin: bool  # Made by a patient with a PIN, and this user may reset it
 
 
 class AppointmentPageOut(BaseModel):
@@ -101,6 +104,18 @@ class DoctorOverviewOut(DoctorOut):
     free_slots_today: list[ClinicDatetime]
 
 
+def show_name(name: str, user: StaffUser) -> str:
+    """The full name for staff. For viewers, only the first letter of each word."""
+    if user.role == StaffRole.STAFF:
+        return name
+    return " ".join(f"{word[0]}•••" for word in name.split())
+
+
+def show_phone(phone: str, user: StaffUser) -> str:
+    """The full number for staff. For viewers, only the last two digits."""
+    return phone if user.role == StaffRole.STAFF else f"••••• •••{phone[-2:]}"
+
+
 def show_doctor(doctor: Doctor) -> DoctorOut:
     return DoctorOut(
         id=doctor.id, name=plain_doctor_name(doctor.name), speciality=doctor.speciality
@@ -113,15 +128,14 @@ def show_appointment(
     return AppointmentOut(
         id=appointment.id,
         doctor=show_doctor(appointment.doctor),
-        patient_name=appointment.patient_name,
-        patient_phone=appointment.patient_phone,
+        patient_name=show_name(appointment.patient_name, user),
+        patient_phone=show_phone(appointment.patient_phone, user),
         start_time=appointment.start_time,
         status=appointment.status,
         source=appointment.source,
         can_change=user.role == StaffRole.STAFF
         and appointment.status == AppointmentStatus.BOOKED
         and appointment.start_time > (now or datetime.now(UTC)),
-        can_reset_pin=user.role == StaffRole.STAFF and appointment.patient_id is not None,
     )
 
 
@@ -133,7 +147,7 @@ def show_event(event: AppointmentEvent, user: StaffUser) -> EventOut:
         actor=event.actor,
         # A viewer sees only "staff", not which person it was.
         staff_email=event.staff_user.email if by_staff and user.role == StaffRole.STAFF else None,
-        patient_name=event.appointment.patient_name,
+        patient_name=show_name(event.appointment.patient_name, user),
         doctor_name=plain_doctor_name(event.appointment.doctor.name),
         old_start_time=event.old_start_time,
         new_start_time=event.new_start_time,

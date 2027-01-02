@@ -11,7 +11,6 @@ runs in its own transactions.
 import hashlib
 import hmac
 import secrets
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv6Address, ip_address
@@ -20,18 +19,10 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.booking.errors import AppointmentNotFound
 from app.config import get_settings
-from app.models import (
-    Appointment,
-    AppointmentAction,
-    AppointmentEvent,
-    AppointmentSource,
-    Patient,
-    PatientSession,
-    PinAttempts,
-)
+from app.models import Patient, PatientSession, PinAttempts
 from app.staff import accounts
+from app.staff.accounts import AccountProblem
 from app.staff.errors import PatientLoginFailed, StaffError, TooManyLogins
 from app.staff.passwords import hash_password, verify_password
 
@@ -133,7 +124,7 @@ async def log_in(
     found = await check_pin(session, phone, pin, ip=ip, now=now)
     checked_hash = found.pin_hash
     async with session.begin():
-        # Lock the patient and look again: staff may have reset the PIN in the meantime.
+        # Lock the patient and look again: the PIN may have been reset in the meantime.
         patient = await session.scalar(
             select(Patient)
             .where(Patient.id == found.id, Patient.pin_hash == checked_hash)
@@ -148,33 +139,22 @@ async def log_in(
     return patient, token
 
 
-async def reset_pin(session: AsyncSession, appointment_id: uuid.UUID, *, staff_user_id: int) -> str:
-    """Give the patient of this appointment a new random PIN, and return it once.
+async def reset_pin(session: AsyncSession, phone: str) -> str:
+    """Give the patient with this number a new random PIN, and return it once.
 
-    Also ends their logins and unlocks their number. The history records who did it, not the PIN.
+    Also ends their logins and unlocks their number. `phone` must be in our own format.
     """
     pin = _random_pin()
     pin_hash = await hash_pin(pin)
     async with session.begin():
         patient = await session.scalar(
-            select(Patient)
-            .join(Appointment, Appointment.patient_id == Patient.id)
-            .where(Appointment.id == appointment_id)
-            .with_for_update(of=Patient)
+            select(Patient).where(Patient.phone == phone).with_for_update()
         )
         if patient is None:
-            raise AppointmentNotFound
+            raise AccountProblem("There is no patient with this mobile number.")
         patient.pin_hash = pin_hash
         await session.execute(delete(PatientSession).where(PatientSession.user_id == patient.id))
         await _forget_tries(session, _key("phone", patient.phone))
-        session.add(
-            AppointmentEvent(
-                appointment_id=appointment_id,
-                action=AppointmentAction.PIN_RESET,
-                actor=AppointmentSource.STAFF,
-                staff_user_id=staff_user_id,
-            )
-        )
     return pin
 
 

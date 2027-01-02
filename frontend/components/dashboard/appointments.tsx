@@ -11,7 +11,6 @@ import { LiveStatus } from "@/components/dashboard/live-status";
 import { Pagination } from "@/components/dashboard/pagination";
 import { PhoneSearch } from "@/components/dashboard/phone-search";
 import { RescheduleDialog } from "@/components/dashboard/reschedule-dialog";
-import { ResetPinDialog } from "@/components/dashboard/reset-pin-dialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useLiveData } from "@/hooks/use-live-data";
@@ -133,12 +132,6 @@ export function Appointments({
 
       {change?.kind === "reschedule" && (
         <RescheduleDialog
-          appointment={change.appointment}
-          onClose={() => setChange(null)}
-        />
-      )}
-      {change?.kind === "reset-pin" && (
-        <ResetPinDialog
           appointment={change.appointment}
           onClose={() => setChange(null)}
         />

@@ -580,6 +580,8 @@ class VoiceReceptionist(FrameProcessor):
                     "type": "booked",
                     "id": str(booking.id),
                     "doctor": booking.doctor_name,
+                    "department": booking.department,
+                    "hospital": booking.hospital,
                     "start_time": booking.start_time.isoformat(),
                 }
             )

@@ -233,27 +233,35 @@ def say_phone(phone: str) -> str:
 
 _SENTENCES: dict[str, dict[Language, str]] = {
     "read_back_book": {
-        Language.ENGLISH: "I will book {patient} with {doctor} on {when}. "
-        "The phone number is {phone}. Shall I confirm this?",
-        Language.HINGLISH: "{patient} ke liye {doctor} ke saath {when} appointment rahegi. "
+        Language.ENGLISH: "I will book {patient} with {doctor}, {department} at {hospital}, "
+        "on {when}. The phone number is {phone}. Shall I confirm this?",
+        Language.HINGLISH: "{patient} ke liye {hospital} ke {department} department mein {doctor} "
+        "ke saath {when} appointment rahegi. "
         "Phone number {phone} hai. Kya main ise confirm kar doon?",
-        Language.HINDI: "{patient} के लिए {doctor} के साथ {when} अपॉइंटमेंट रहेगी। "
+        Language.HINDI: "{patient} के लिए {hospital} के {department} department में {doctor} के साथ "
+        "{when} अपॉइंटमेंट रहेगी। "
         "फ़ोन नंबर {phone} है। क्या मैं इसे कन्फ़र्म कर दूँ?",
     },
     "read_back_reschedule": {
-        Language.ENGLISH: "I will move {patient}'s appointment with {doctor} to {when}. "
+        Language.ENGLISH: "I will move {patient}'s appointment with {doctor}, {department} at "
+        "{hospital}, to {when}. "
         "Shall I confirm this?",
-        Language.HINGLISH: "{patient} ki {doctor} ke saath appointment badal kar {when} rahegi. "
+        Language.HINGLISH: "{patient} ki {hospital} ke {department} department mein {doctor} "
+        "ke saath appointment badal kar {when} rahegi. "
         "Kya main ise confirm kar doon?",
-        Language.HINDI: "{patient} की {doctor} के साथ अपॉइंटमेंट बदलकर {when} रहेगी। "
+        Language.HINDI: "{patient} की {hospital} के {department} department में {doctor} के साथ "
+        "अपॉइंटमेंट बदलकर {when} रहेगी। "
         "क्या मैं इसे कन्फ़र्म कर दूँ?",
     },
     "read_back_cancel": {
-        Language.ENGLISH: "I will cancel {patient}'s appointment with {doctor} on {when}. "
+        Language.ENGLISH: "I will cancel {patient}'s appointment with {doctor}, {department} at "
+        "{hospital}, on {when}. "
         "Shall I confirm this?",
-        Language.HINGLISH: "{patient} ki {doctor} ke saath {when} wali appointment cancel hogi. "
+        Language.HINGLISH: "{patient} ki {hospital} ke {department} department mein {doctor} "
+        "ke saath {when} wali appointment cancel hogi. "
         "Kya main ise confirm kar doon?",
-        Language.HINDI: "{patient} की {doctor} के साथ {when} वाली अपॉइंटमेंट कैंसल होगी। "
+        Language.HINDI: "{patient} की {hospital} के {department} department में {doctor} के साथ "
+        "{when} वाली अपॉइंटमेंट कैंसल होगी। "
         "क्या मैं इसे कन्फ़र्म कर दूँ?",
     },
     "ask_date_closed": {
@@ -273,9 +281,10 @@ _SENTENCES: dict[str, dict[Language, str]] = {
         Language.HINDI: "आपने {asked} कहा था। क्या उसकी जगह {when} ठीक रहेगा?",
     },
     "done_book": {
-        Language.ENGLISH: "Your appointment with {doctor} is booked for {when}.",
-        Language.HINGLISH: "Aapki appointment {doctor} ke saath {when} book ho gayi hai.",
-        Language.HINDI: "आपकी अपॉइंटमेंट {doctor} के साथ {when} बुक हो गई है।",
+        Language.ENGLISH: "Your appointment with {doctor} at {hospital} is booked for {when}.",
+        Language.HINGLISH: "Aapki appointment {hospital} mein {doctor} ke saath {when} book "
+        "ho gayi hai.",
+        Language.HINDI: "आपकी अपॉइंटमेंट {hospital} में {doctor} के साथ {when} बुक हो गई है।",
     },
     "done_reschedule": {
         Language.ENGLISH: "Your appointment with {doctor} has been moved to {when}.",
@@ -358,11 +367,11 @@ _SENTENCES: dict[str, dict[Language, str]] = {
     },
     "pin_locked": {
         Language.ENGLISH: "There were too many wrong tries, so nothing was changed. Please try "
-        "again after 15 minutes, or ask the clinic's staff.",
+        "again after 15 minutes, or contact the clinic.",
         Language.HINGLISH: "Bahut baar galat PIN diya gaya hai, isliye kuch badla nahi gaya. "
-        "Kripya 15 minute baad koshish kijiye, ya clinic ke staff se baat kijiye.",
+        "Kripya 15 minute baad koshish kijiye, ya clinic se baat kijiye.",
         Language.HINDI: "बहुत बार गलत PIN दिया गया है, इसलिए कुछ बदला नहीं गया। कृपया 15 minute बाद "
-        "कोशिश कीजिए, या clinic के staff से बात कीजिए।",
+        "कोशिश कीजिए, या clinic से बात कीजिए।",
     },
     "pin_problem": {
         Language.ENGLISH: "Sorry, I could not check the PIN because of a technical problem. Please "

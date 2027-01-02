@@ -9,7 +9,8 @@ from app.agent.conversation import Conversation
 from app.agent.receptionist import Receptionist
 from app.booking.service import CLINIC_TIMEZONE
 from app.llm.base import LLMReply
-from tests.fake_clinic import PATIENT, no_database, patch_clinic
+from tests.dashboard import choice_of
+from tests.fake_clinic import PATIENT, VERMA, no_database, patch_clinic
 from tests.fake_llm import FakeLLM, call, say
 from tests.test_voice import phone_call
 
@@ -28,7 +29,6 @@ def prepare(kind: str, day: int) -> LLMReply:
         return call("prepare_reschedule", appointment_number=1, new_date=date, new_time="10:00")
     return call(
         "prepare_booking",
-        doctor_id=1,
         date=date,
         time="10:00",
         patient_name="Asha",
@@ -44,7 +44,7 @@ def clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 class Chat:
     def __init__(self) -> None:
         self.llm = FakeLLM()
-        self.conversation = Conversation(PATIENT)
+        self.conversation = Conversation(PATIENT, choice=choice_of(VERMA))
         self.agent = Receptionist(self.llm, no_database, clock=lambda: NOW)
 
     async def send(self, text: str, *steps: object) -> str:
@@ -97,7 +97,7 @@ async def test_other_date_stays_blocked_without_a_yes(chat: Chat, kind: str, ans
 
 
 async def test_model_may_explain_the_change_itself(chat: Chat) -> None:
-    look = call("get_free_slots", doctor_id=1, date="2030-01-13")
+    look = call("get_free_slots", date="2030-01-13")
     await chat.send("Sunday ko aana hai", look, say("Sunday ko clinic band hai. Saturday chalega?"))
 
     assert "confirm kar doon" in await chat.send(f"Haan, Asha, {PHONE}", prepare("book", 12))
@@ -119,7 +119,7 @@ async def test_patient_can_name_the_new_date(chat: Chat) -> None:
 
 async def test_unknown_words_use_the_date_that_was_looked_up(chat: Chat) -> None:
     await chat.start("book")
-    look = call("get_free_slots", doctor_id=1, date="2030-01-13")
+    look = call("get_free_slots", date="2030-01-13")
 
     question = await chat.send("Chhutti wale din aana hai", look, prepare("book", 12))
 

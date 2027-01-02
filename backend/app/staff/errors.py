@@ -11,11 +11,11 @@ class StaffError(Exception):
 
 
 class LoginFailed(StaffError):
-    """The same for a wrong password, an unknown email and an inactive user."""
+    """The same for every wrong detail, an unknown email, and an inactive or unassigned user."""
 
     status = 401
     code = "login_failed"
-    message = "The email or password is not correct."
+    message = "These login details are not correct."
 
 
 class PatientLoginFailed(StaffError):

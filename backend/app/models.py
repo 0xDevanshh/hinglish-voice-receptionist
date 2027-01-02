@@ -37,7 +37,7 @@ class AppointmentAction(StrEnum):
     BOOKED = "booked"
     RESCHEDULED = "rescheduled"
     CANCELLED = "cancelled"
-    PIN_RESET = "pin_reset"  # Staff gave the patient of this appointment a new PIN
+    PIN_RESET = "pin_reset"  # Staff could do this until January 2027. Old entries keep it.
 
 
 class StaffRole(StrEnum):
@@ -49,13 +49,40 @@ class Base(DeclarativeBase):
     pass
 
 
-class Doctor(Base):
-    __tablename__ = "doctors"
+class Hospital(Base):
+    __tablename__ = "hospitals"
+    __table_args__ = (UniqueConstraint("name", name="uq_hospitals_name"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
+
+
+class Department(Base):
+    """A department of one hospital. Another hospital may have one with the same name."""
+
+    __tablename__ = "departments"
+    __table_args__ = (
+        UniqueConstraint("hospital_id", "name", name="uq_departments_hospital_id_name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    hospital_id: Mapped[int] = mapped_column(ForeignKey("hospitals.id"))
+    name: Mapped[str] = mapped_column(String(100))
+
+    hospital: Mapped[Hospital] = relationship(lazy="joined", innerjoin=True)
+
+
+class Doctor(Base):
+    __tablename__ = "doctors"
+    __table_args__ = (Index("ix_doctors_department_id", "department_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"))
+    name: Mapped[str] = mapped_column(String(100))
     speciality: Mapped[str] = mapped_column(String(100))
     active: Mapped[bool] = mapped_column(server_default=text("true"))
+
+    department: Mapped[Department] = relationship(lazy="joined", innerjoin=True)
 
 
 class DoctorSchedule(Base):
@@ -133,14 +160,20 @@ class StaffUser(Base):
         UniqueConstraint("email", name="uq_staff_users_email"),
         CheckConstraint("email = lower(email)", name="ck_staff_users_email_lower"),
         CheckConstraint("role IN ('staff', 'viewer')", name="ck_staff_users_role"),
+        Index("ix_staff_users_department_id", "department_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(100))  # None only before they are assigned
+    # The only department whose data they can see. Without one, they cannot log in.
+    department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id"))
     email: Mapped[str] = mapped_column(String(254))
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(10))
     active: Mapped[bool] = mapped_column(server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    department: Mapped[Department | None] = relationship(lazy="joined")
 
 
 class StaffSession(Base):

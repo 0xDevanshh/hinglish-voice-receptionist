@@ -1,11 +1,11 @@
 # Hinglish Voice Receptionist
 
-A browser-based AI receptionist for a clinic. Patients speak in Hinglish to
+A browser-based AI receptionist for a group of hospitals. Patients speak in Hinglish to
 check free slots and to book, reschedule or cancel appointments.
 
 > **Work in progress.** Patients talk to an AI receptionist that books, reschedules
 > and cancels appointments, and see them online with their mobile number and a PIN.
-> Staff manage them in a dashboard.
+> Staff manage their own department's appointments in a dashboard.
 
 > **Use fake patient data only.** Mobile numbers are not verified, so anyone can
 > register a number that is not theirs. A real clinic should verify them with an OTP.
@@ -48,7 +48,8 @@ Voice calls need two values in `.env`. Never commit that file.
 1. Create a [Neon](https://neon.com) project with a second branch called `test`.
 2. In `.env`, set `DATABASE_URL` to the main branch's connection string and
    `TEST_DATABASE_URL` to the `test` branch's.
-3. Create the tables and add three fictional doctors:
+3. Create the tables, and add 3 fictional hospitals with 4 departments each and 2 doctors
+   in every department:
 
 ```sh
 cd backend
@@ -104,31 +105,41 @@ Anyone can call without logging in. The receptionist asks for a mobile number an
   PINs, so without a secret kept outside the database, leaked hashes would be easy to guess.
 - **Lock:** 5 wrong PINs lock a number for 15 minutes, counting calls and the website
   together. Each IP address also has a limit.
-- **Forgotten PIN:** staff can reset it in the dashboard. The new PIN is shown once, and
-  the patient is logged out everywhere.
+- **One PIN for all hospitals:** a patient sees their bookings from every hospital.
+- **Forgotten PIN:** only the owner can reset it, with a command, because it opens bookings
+  at every hospital. From `backend/`, run `uv run python -m app.patients.reset_pin`. The new
+  PIN is shown once, and the patient is logged out everywhere.
 
 Known limits: anyone can lock a number by trying wrong PINs, slow guessing over many days
 is still possible, and a caller can find out whether a number is registered.
 
-Bookings made by staff, and those from before PINs, are visible only to staff.
+Bookings made by staff, and those from before PINs, are visible only to that department's
+staff.
 
 ## Staff dashboard
 
-Staff log in at <http://localhost:3000/staff/login> to see and manage appointments. There
-is no public sign-up. Create users yourself, from `backend/`:
+Staff log in at <http://localhost:3000/staff> with their hospital, department, email and
+password. All four must match. There is no public sign-up. Create users yourself, from
+`backend/`. Each command asks for what it needs:
 
 ```sh
-uv run python -m app.staff.users create --role staff
-uv run python -m app.staff.users create --role viewer
+uv run python -m app.staff.users create
+uv run python -m app.staff.users assign           # move a user to a department
 uv run python -m app.staff.users reset-password   # also logs the user out everywhere
 uv run python -m app.staff.users create-demo      # the public demo login
 ```
 
-| Role | Can do |
-| --- | --- |
-| `staff` | See, book, reschedule and cancel appointments, search by phone number, and reset PINs |
-| `viewer` | See everything, including patient names and phone numbers, but change nothing |
+Users from before departments existed cannot log in until `assign` gives them one.
 
+| Role | Can do in their own department |
+| --- | --- |
+| `staff` | See, book, reschedule and cancel appointments, and search by phone number |
+| `viewer` | See everything except full patient names and phone numbers, and change nothing |
+
+- **One department only.** The backend takes the department from the login, never from the
+  request. Anything in another department gets the same answer as something that does not
+  exist.
+- **Masking** happens on the server, so a viewer's browser never receives the full details.
 - **The demo login is public.** Its email and password are in
   `backend/app/staff/accounts.py`, and it is always a viewer. Never create it in a
   database with real patients.
@@ -137,7 +148,7 @@ uv run python -m app.staff.users create-demo      # the public demo login
   hours in total. Five attempts in 15 minutes block that email for a while.
 - **One address:** the browser calls `/api/*` on the website, and Next.js passes the
   request on to FastAPI, which checks the login and role every time.
-- **Activity** shows who booked, moved or cancelled an appointment, or reset a PIN: the
+- **Activity** shows who booked, moved or cancelled an appointment: the
   voice agent, staff, or the chat agent for bookings from the old text chat. Viewers do
   not see which staff member it was.
 - **Automatic refresh** runs every 15 seconds and stops while the tab is hidden.
@@ -148,7 +159,7 @@ uv run python -m app.staff.users create-demo      # the public demo login
 
 ## API
 
-These endpoints need a staff or viewer login:
+These endpoints need a staff or viewer login, and cover only that user's department:
 
 | Action | Endpoint | Role |
 | --- | --- | --- |
@@ -162,13 +173,12 @@ These endpoints need a staff or viewer login:
 | Search by phone | `POST /appointments/search` | staff |
 | Reschedule | `POST /appointments/{appointment_id}/reschedule` | staff |
 | Cancel | `POST /appointments/{appointment_id}/cancel` | staff |
-| Reset a PIN | `POST /appointments/{appointment_id}/reset-pin` | staff |
 
 These are for patients:
 
 | Action | Endpoint | Login |
 | --- | --- | --- |
-| Doctors with timings | `GET /public/doctors` | none |
+| Hospitals, departments and doctors | `GET /public/hospitals` | none |
 | Start a voice call | `POST /voice/calls` | none, the call asks for the PIN |
 | Log in | `POST /patient/auth/login` | number and PIN |
 | Own appointments | `GET /patient/appointments` | patient |
@@ -179,6 +189,11 @@ These are for patients:
 
 ## The agent
 
+- **One question at a time:** hospital, department, doctor, then date and time. Anything the
+  patient already said is not asked again.
+- **Names are never guessed.** They come from the database and are matched by sound, so
+  "सिटी" finds City Hospital. If a name is unclear, or the patient has not picked one, code
+  refuses it and the agent asks. Changing the hospital clears the choices after it.
 - **Nothing is saved without a yes.** A "prepare" tool only stores a pending
   action, and the details are read back. The "confirm" tool fails unless the
   patient has answered since then. Code enforces this, not the prompt.
@@ -222,7 +237,7 @@ Everything between the browser, Sarvam and Neon runs inside the FastAPI backend.
 
 From the moment the patient stops speaking until the browser plays the reply,
 measured in Chrome on one 150-second test call with generated speech (11 turns,
-January 2027, before PINs were added):
+January 2027, before PINs and hospitals were added):
 
 | | Time |
 | --- | --- |
@@ -239,7 +254,7 @@ of 1.63 s, so expect it to vary.
 
 Twelve scripted text conversations with the real model. They use fake patients and the
 test database, and they cost money. All 12 passed in the last run, which was before PINs
-were added. The updated conversations have not been run with the real model yet.
+and hospitals were added. The updated conversations have not been run with the real model yet.
 
 ```sh
 cd backend

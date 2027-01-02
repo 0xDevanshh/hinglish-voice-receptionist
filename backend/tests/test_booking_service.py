@@ -23,7 +23,7 @@ from app.booking.errors import (
 )
 from app.booking.service import CLINIC_TIMEZONE, StaffAccess
 from app.models import Appointment, AppointmentStatus, Doctor, DoctorSchedule
-from app.seed import DOCTORS, seed_doctors
+from app.seed import DOCTOR_COUNT, HOSPITALS, seed_doctors
 from tests.dashboard import add_patient
 
 pytestmark = [pytest.mark.db, pytest.mark.anyio]
@@ -166,7 +166,7 @@ async def test_invalid_times_are_rejected(
             await service.reschedule_appointment(
                 session,
                 appointment_id=original_id,
-                owner=StaffAccess.ALL,
+                owner=StaffAccess(doctor.department_id),
                 new_start_time=start_time,
                 now=NOW,
             )
@@ -211,7 +211,7 @@ async def test_cancelled_slot_can_be_booked_again(
     first = await book(session, doctor, at(10), account=account)
 
     cancelled = await service.cancel_appointment(
-        session, appointment_id=first.id, owner=StaffAccess.ALL, now=NOW
+        session, appointment_id=first.id, owner=StaffAccess(doctor.department_id), now=NOW
     )
 
     assert cancelled.status == AppointmentStatus.CANCELLED
@@ -268,7 +268,7 @@ async def test_reschedule_moves_the_booking(session: AsyncSession, doctor: Docto
     moved = await service.reschedule_appointment(
         session,
         appointment_id=appointment.id,
-        owner=StaffAccess.ALL,
+        owner=StaffAccess(doctor.department_id),
         new_start_time=at(14),
         now=NOW,
     )
@@ -292,7 +292,7 @@ async def test_failed_reschedule_keeps_the_original_booking(
         await service.reschedule_appointment(
             session,
             appointment_id=original_id,
-            owner=StaffAccess.ALL,
+            owner=StaffAccess(doctor.department_id),
             new_start_time=at(11),
             now=NOW,
         )
@@ -310,7 +310,7 @@ async def test_reschedule_needs_an_active_doctor(session: AsyncSession, doctor: 
         await service.reschedule_appointment(
             session,
             appointment_id=appointment.id,
-            owner=StaffAccess.ALL,
+            owner=StaffAccess(doctor.department_id),
             new_start_time=at(14),
             now=NOW,
         )
@@ -415,6 +415,12 @@ async def test_clinic_date_is_used_around_midnight(session: AsyncSession, doctor
 
 
 async def test_seed_is_safe_to_run_twice(session: AsyncSession) -> None:
-    assert await seed_doctors(session) == len(DOCTORS)
+    assert await seed_doctors(session) == DOCTOR_COUNT
     assert await seed_doctors(session) == 0
-    assert len(await service.list_doctors(session)) == len(DOCTORS)
+    assert len(await service.list_doctors(session)) == DOCTOR_COUNT
+    departments = await service.list_departments(session)
+    assert len(departments) == 12
+    assert len({department.name for department in departments}) == 4
+    assert list(dict.fromkeys(d.hospital.name for d in departments)) == list(HOSPITALS)
+    for department in departments:
+        assert len(await service.list_doctors(session, department.id)) == 2

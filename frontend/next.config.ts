@@ -23,6 +23,10 @@ const nextConfig: NextConfig = {
   rewrites() {
     return [{ source: "/api/:path*", destination: `${backendUrl}/:path*` }];
   },
+  // The old address of the staff login. Next.js keeps the query.
+  redirects() {
+    return [{ source: "/staff/login", destination: "/staff", permanent: false }];
+  },
   headers() {
     return [
       {
