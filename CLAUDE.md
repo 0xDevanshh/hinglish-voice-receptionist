@@ -35,7 +35,7 @@ logic into Next.js.
   `confirm_pending_action` may change the database.
 - Retry only LLM requests, never a tool that changes data. If a save's result is
   unknown, check the database first.
-- Code writes the read-back and the success sentences. The model writes the rest.
+- Code writes the read-back, the PIN questions and the success sentences. The model writes the rest.
 - An action for a date the patient did not ask for needs their agreement first. This
   is enforced in `agent/tools.py` too.
 - Log only tool names, results and timings. Never log messages.
@@ -57,10 +57,26 @@ logic into Next.js.
 - Never record or save audio. Normal tests use fake speech services. Live calls cost
   money: tell me the estimate and wait for my OK first.
 
+## Patients and PINs
+
+- Patients are known by mobile number and PIN (`backend/app/patients/pins.py`). Calls need
+  no login, but nothing is booked, found or changed before `check_pin` succeeds. Then code
+  limits every tool to that patient. Never trust a patient ID from the model or the browser.
+- A PIN never reaches the AI model, history, transcript, logs or database as plain text.
+  `agent/pin.py` replaces it with a placeholder first. Never speak it aloud.
+- Never print or log `PIN_SECRET`. Changing it makes every saved PIN useless.
+- Wrong tries are counted in the database, before the PIN is checked. Voice and web share
+  the count. Use one message for a wrong number and a wrong PIN.
+- Appointments without a patient are visible to staff only. Never link them by phone number.
+- The booking pop-up comes from a server event after the save, never from the transcript.
+
 ## Staff dashboard
 
 - Login and roles live in `backend/app/staff/`, and the backend checks them on every
-  request. Only `/health`, `/chat`, voice calls and `/auth` may work without a login.
+  request. Only `/health`, `/public/doctors`, voice calls and the login endpoints
+  (`/auth`, `/patient/auth`) may work without a login.
+- Patients log in at `/login`, which never mentions staff. Staff log in at `/staff/login`.
+  Neither login opens the other's pages.
 - `staff` manages appointments. `viewer` sees everything, patient details included, but
   changes nothing and does not see staff emails.
 - The demo login (`create-demo`) is public, so it must stay a viewer. Only it may skip the
