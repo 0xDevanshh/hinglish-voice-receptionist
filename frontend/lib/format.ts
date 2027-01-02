@@ -39,6 +39,9 @@ export const formatDate = (date: string) => longDay.format(atNoon(date));
 export const formatShortDate = (date: string) => shortDay.format(atNoon(date));
 export const formatDateTime = (value: string) =>
   `${formatDay(value)}, ${formatTime(value)}`;
+/** "14:00:00" in clinic time becomes "2:00 pm". */
+export const formatClock = (value: string) =>
+  formatTime(`2027-01-01T${value}+05:30`);
 export const clinicDate = (value: Date) => isoDay.format(value);
 
 export function addDays(date: string, days: number) {

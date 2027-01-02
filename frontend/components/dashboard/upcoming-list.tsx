@@ -25,7 +25,7 @@ export function UpcomingList({ appointments }: { appointments: Appointment[] }) 
           <EmptyState
             icon={CalendarClock}
             title="No upcoming appointments"
-            text="Appointments booked by voice, chat or staff will appear here."
+            text="Appointments booked by voice or by staff will appear here."
           />
         ) : (
           <ul className="divide-y">

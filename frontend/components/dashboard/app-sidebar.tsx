@@ -15,6 +15,7 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { CLINIC_NAME } from "@/lib/clinic";
 
 export function AppSidebar() {
   const path = usePathname();
@@ -28,7 +29,7 @@ export function AppSidebar() {
             <HeartPulse aria-hidden className="size-5" />
           </span>
           <span className="truncate font-semibold group-data-[collapsible=icon]:hidden">
-            Demo Clinic
+            {CLINIC_NAME}
           </span>
         </div>
       </SidebarHeader>

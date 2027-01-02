@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarCheck, CalendarClock, CalendarX, History } from "lucide-react";
+import { CalendarCheck, CalendarClock, CalendarX, History, KeyRound } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "@/components/dashboard/empty-state";
 import { LiveStatus } from "@/components/dashboard/live-status";
@@ -14,6 +14,7 @@ const ICONS = {
   booked: CalendarCheck,
   rescheduled: CalendarClock,
   cancelled: CalendarX,
+  pin_reset: KeyRound,
 };
 
 export function Activity({ initial }: { initial: Page<ActivityEvent> }) {
@@ -68,9 +69,10 @@ function EventRow({ event }: { event: ActivityEvent }) {
       </span>
       <div className="min-w-0 flex-1 text-sm">
         <p className="break-words">
-          <span className="font-medium">{who(event)}</span> {event.action}{" "}
-          <span className="font-medium">{event.patient_name}</span> with{" "}
-          {event.doctor_name}
+          <span className="font-medium">{who(event)}</span>{" "}
+          {event.action === "pin_reset" ? "reset the PIN of" : event.action}{" "}
+          <span className="font-medium">{event.patient_name}</span>
+          {event.action !== "pin_reset" && ` with ${event.doctor_name}`}
         </p>
         <p className="text-muted-foreground">{whatChanged(event)}</p>
         <p className="text-xs text-muted-foreground">
@@ -89,6 +91,7 @@ function who({ actor, staff_email }: ActivityEvent) {
 }
 
 function whatChanged({ action, old_start_time, new_start_time }: ActivityEvent) {
+  if (action === "pin_reset") return "The patient was logged out everywhere";
   const before = old_start_time && formatDateTime(old_start_time);
   const after = new_start_time && formatDateTime(new_start_time);
   if (action === "rescheduled") return `From ${before} to ${after}`;

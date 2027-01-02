@@ -37,7 +37,7 @@ export function CountChart({
           <EmptyState
             icon={ChartColumn}
             title="No bookings in the last 7 days"
-            text="New bookings from voice, chat and staff will appear here."
+            text="New bookings from voice and staff will appear here."
           />
         ) : (
           <>

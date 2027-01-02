@@ -11,7 +11,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { useLiveData } from "@/hooks/use-live-data";
-import { formatTime, plural } from "@/lib/format";
+import { formatClock, formatTime, plural } from "@/lib/format";
 import type { DoctorOverview } from "@/lib/types";
 
 const REQUEST = { path: "/dashboard/doctors" };
@@ -97,7 +97,7 @@ function DoctorCard({ doctor }: { doctor: DoctorOverview }) {
                       ? "Closed"
                       : periods.map((period) => (
                           <span key={period.start_time} className="block whitespace-nowrap">
-                            {clock(period.start_time)} to {clock(period.end_time)}
+                            {formatClock(period.start_time)} to {formatClock(period.end_time)}
                           </span>
                         ))}
                   </dd>
@@ -109,9 +109,4 @@ function DoctorCard({ doctor }: { doctor: DoctorOverview }) {
       </CardContent>
     </Card>
   );
-}
-
-/** "14:00:00" in clinic time becomes "2:00 pm". */
-function clock(value: string) {
-  return formatTime(`2027-01-01T${value}+05:30`);
 }

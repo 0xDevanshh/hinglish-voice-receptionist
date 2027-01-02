@@ -11,7 +11,7 @@ import {
 import { formatDateTime, formatDay, formatPhone, formatTime } from "@/lib/format";
 import type { Appointment } from "@/lib/types";
 
-export type Change = { kind: "reschedule" | "cancel"; appointment: Appointment };
+export type Change = { kind: "reschedule" | "cancel" | "reset-pin"; appointment: Appointment };
 
 type Props = {
   appointments: Appointment[];
@@ -102,7 +102,7 @@ function AppointmentCards({ appointments, canManage, onChange }: Props) {
             <p>{appointment.doctor.name}</p>
             <SourceLabel source={appointment.source} />
           </div>
-          {canManage && appointment.can_change && (
+          {canManage && (appointment.can_change || appointment.can_reset_pin) && (
             <Actions appointment={appointment} onChange={onChange} />
           )}
         </li>
@@ -118,7 +118,7 @@ function Actions({
   appointment: Appointment;
   onChange: (change: Change) => void;
 }) {
-  if (!appointment.can_change) {
+  if (!appointment.can_change && !appointment.can_reset_pin) {
     return (
       <span className="text-xs text-muted-foreground">
         {appointment.status === "booked" ? "Past" : "None"}
@@ -132,20 +132,32 @@ function Actions({
     </span>
   );
   return (
-    <span className="inline-flex gap-2">
-      <Button
-        variant="outline"
-        onClick={() => onChange({ kind: "reschedule", appointment })}
-      >
-        Reschedule{details}
-      </Button>
-      <Button
-        variant="ghost"
-        className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-        onClick={() => onChange({ kind: "cancel", appointment })}
-      >
-        Cancel{details}
-      </Button>
+    <span className="inline-flex flex-wrap justify-end gap-2">
+      {appointment.can_reset_pin && (
+        <Button
+          variant="ghost"
+          onClick={() => onChange({ kind: "reset-pin", appointment })}
+        >
+          Reset PIN{details}
+        </Button>
+      )}
+      {appointment.can_change && (
+        <>
+          <Button
+            variant="outline"
+            onClick={() => onChange({ kind: "reschedule", appointment })}
+          >
+            Reschedule{details}
+          </Button>
+          <Button
+            variant="ghost"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => onChange({ kind: "cancel", appointment })}
+          >
+            Cancel{details}
+          </Button>
+        </>
+      )}
     </span>
   );
 }
