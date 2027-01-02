@@ -14,6 +14,7 @@ from app.models import (
     AppointmentSource,
     AppointmentStatus,
     Doctor,
+    DoctorSchedule,
     StaffRole,
     StaffUser,
 )
@@ -39,6 +40,7 @@ class AppointmentOut(BaseModel):
     status: str
     source: str
     can_change: bool  # Booked, not in the past, and this user may change it
+    can_reset_pin: bool  # Made by a patient with a PIN, and this user may reset it
 
 
 class AppointmentPageOut(BaseModel):
@@ -119,6 +121,7 @@ def show_appointment(
         can_change=user.role == StaffRole.STAFF
         and appointment.status == AppointmentStatus.BOOKED
         and appointment.start_time > (now or datetime.now(UTC)),
+        can_reset_pin=user.role == StaffRole.STAFF and appointment.patient_id is not None,
     )
 
 
@@ -154,14 +157,13 @@ def show_summary(summary: Summary, user: StaffUser) -> SummaryOut:
     )
 
 
+def show_period(period: DoctorSchedule) -> PeriodOut:
+    return PeriodOut(weekday=period.weekday, start_time=period.start_time, end_time=period.end_time)
+
+
 def show_doctor_overview(overview: DoctorOverview) -> DoctorOverviewOut:
     return DoctorOverviewOut(
         **show_doctor(overview.doctor).model_dump(),
-        schedule=[
-            PeriodOut(
-                weekday=period.weekday, start_time=period.start_time, end_time=period.end_time
-            )
-            for period in overview.schedule
-        ],
+        schedule=[show_period(period) for period in overview.schedule],
         free_slots_today=overview.free_slots_today,
     )

@@ -4,7 +4,7 @@ from httpx2 import ASGITransport, AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.main import app
-from app.models import StaffRole, StaffUser
+from app.models import Patient, StaffRole, StaffUser
 from app.staff import accounts
 from app.staff.access import CSRF_HEADER
 
@@ -29,3 +29,14 @@ async def add_user(
 
 async def log_in(client: AsyncClient, email: str, password: str = PASSWORD) -> Response:
     return await client.post("/auth/login", json={"email": email, "password": password})
+
+
+async def add_patient(
+    sessions: async_sessionmaker[AsyncSession], phone: str = "+919876543210"
+) -> int:
+    """A patient for tests that do not use the PIN."""
+    async with sessions.begin() as session:
+        patient = Patient(phone=phone, pin_hash="unused")
+        session.add(patient)
+        await session.flush()
+        return patient.id

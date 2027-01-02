@@ -1,4 +1,4 @@
-"""Log in, log out, and see who is logged in."""
+"""Staff log in, log out, and see who is logged in."""
 
 import logging
 from functools import lru_cache
@@ -9,10 +9,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
 from app.database import get_session
 from app.staff import accounts
-from app.staff.access import CurrentUser, check_same_site, cookie_name
+from app.staff.access import (
+    STAFF_COOKIE,
+    CurrentUser,
+    check_same_site,
+    delete_cookie,
+    read_cookie,
+    set_cookie,
+)
 from app.staff.errors import StaffError, TooManyLogins
 from app.staff.limits import LoginLimiter
 
@@ -51,38 +57,23 @@ async def log_in(
     try:
         limiter.count(email)
         user, token = await accounts.log_in(
-            session, email, body.password, old_token=request.cookies.get(cookie_name())
+            session, email, body.password, old_token=read_cookie(request, STAFF_COOKIE)
         )
     except StaffError as error:
         logger.info("login outcome=%s", error.code)
         raise
     limiter.succeeded(email)
     logger.info("login outcome=ok")
-    response.headers["Cache-Control"] = "no-store"
-    response.set_cookie(
-        cookie_name(),
-        token,
-        max_age=int(accounts.SESSION_LIFETIME.total_seconds()),
-        path="/",
-        httponly=True,
-        samesite="lax",
-        secure=get_settings().environment == "production",
-    )
+    set_cookie(response, STAFF_COOKIE, token, accounts.SESSION_LIFETIME)
     return user
 
 
 @router.post("/logout", status_code=204, dependencies=[Depends(check_same_site)])
 async def log_out(request: Request, session: Session) -> Response:
-    if token := request.cookies.get(cookie_name()):
+    if token := read_cookie(request, STAFF_COOKIE):
         await accounts.log_out(session, token)
-    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-    response.delete_cookie(
-        cookie_name(),
-        path="/",
-        httponly=True,
-        samesite="lax",
-        secure=get_settings().environment == "production",
-    )
+    response = Response(status_code=204)
+    delete_cookie(response, STAFF_COOKIE)
     return response
 
 

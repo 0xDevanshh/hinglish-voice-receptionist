@@ -60,7 +60,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a user")
     create.add_argument("--role", required=True, choices=[role.value for role in StaffRole])
-    commands.add_parser("reset-password", help="change a password and log the user out")
+    commands.add_parser("reset-password", help="change a password and log the user out everywhere")
     commands.add_parser("create-demo", help="create the public, read-only demo login")
     args = parser.parse_args()
     try:

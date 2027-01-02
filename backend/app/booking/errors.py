@@ -62,6 +62,13 @@ class InvalidPatientName(BookingError):
     message = "Please give a patient name of 1 to 100 characters."
 
 
+class PatientAlreadyExists(BookingError):
+    """Another call registered this number after we checked it. Its PIN must be checked first."""
+
+    code = "pin_needed_again"
+    message = "Please give the PIN for this mobile number again."
+
+
 class SameTime(BookingError):
     code = "same_time"
     message = "The appointment is already at this time."

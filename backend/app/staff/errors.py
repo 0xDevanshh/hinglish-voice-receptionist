@@ -18,10 +18,18 @@ class LoginFailed(StaffError):
     message = "The email or password is not correct."
 
 
+class PatientLoginFailed(StaffError):
+    """The same for a wrong PIN and an unknown mobile number."""
+
+    status = 401
+    code = "login_failed"
+    message = "The mobile number or PIN is not correct."
+
+
 class TooManyLogins(StaffError):
     status = 429
     code = "too_many_logins"
-    message = "Too many login attempts. Please wait and try again."
+    message = "Too many attempts. Please wait and try again."
 
     def __init__(self, retry_after: int) -> None:
         super().__init__()
@@ -43,4 +51,4 @@ class NotAllowed(StaffError):
 class CrossSiteRequest(StaffError):
     status = 403
     code = "cross_site_request"
-    message = "This request did not come from the dashboard."
+    message = "This request did not come from our website."
