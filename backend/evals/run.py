@@ -17,17 +17,30 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.conversation import Conversation
-from app.agent.language import claims_to_hold_slot, detect_language
+from app.agent.language import asks_for_pin, claims_to_hold_slot, detect_language
 from app.agent.receptionist import Receptionist, ReceptionistUnavailable
 from app.booking.service import CLINIC_TIMEZONE
 from app.config import get_settings
 from app.database import build_engine
 from app.llm.base import LLM, LLMError, LLMReply, Message
 from app.llm.sarvam import SarvamLLM
-from app.models import Appointment, Base, Doctor
+from app.models import Appointment, AppointmentEvent, Base, Doctor, Patient, PinAttempts
+from app.patients import pins
 from app.redaction import install as hide_secrets
 from app.seed import seed_doctors
-from evals.scenarios import NOW, SCENARIOS, Booking, Run, Scenario, Yes
+from evals.scenarios import (
+    NOW,
+    OTHER_PHONE,
+    OTHER_PIN,
+    PHONE,
+    PIN,
+    SCENARIOS,
+    Booking,
+    Pin,
+    Run,
+    Scenario,
+    Yes,
+)
 from tests.db_safety import temporary_schema
 
 WORKERS = 4
@@ -38,7 +51,7 @@ DEFAULT_MAX_COST = 15.0  # Rupees
 # Rupees for 1 million tokens, without GST. Cached input is counted at the full price, so
 # the real cost can only be lower: https://docs.sarvam.ai/api/getting-started/pricing
 PRICE_INPUT, PRICE_OUTPUT = 29.28, 73.2
-ESTIMATED_REQUESTS, ESTIMATED_INPUT, ESTIMATED_OUTPUT = 110, 2600, 80
+ESTIMATED_REQUESTS, ESTIMATED_INPUT, ESTIMATED_OUTPUT = 130, 2600, 80
 
 
 class LimitReached(LLMError):
@@ -108,15 +121,25 @@ class MeteredLLM:
 
 
 async def set_up(sessions: async_sessionmaker[AsyncSession], scenario: Scenario) -> None:
+    """Save the existing appointments, and a patient with a PIN for each of their numbers."""
     async with sessions.begin() as session:
-        await session.execute(delete(Appointment))
+        for table in (AppointmentEvent, Appointment, Patient, PinAttempts):
+            await session.execute(delete(table))
+        patients = {
+            phone: Patient(phone=phone, pin_hash=await pins.hash_pin(pin))
+            for phone, pin in ((PHONE, PIN), (OTHER_PHONE, OTHER_PIN))
+            if any(booking.phone == phone for booking in scenario.existing)
+        }
+        session.add_all(patients.values())
+        await session.flush()
         doctors = {doctor.name: doctor for doctor in await session.scalars(select(Doctor))}
         for booking in scenario.existing:
             start = f"2030-01-{booking.when}"
             session.add(
                 Appointment(
                     doctor=doctors[booking.doctor],
-                    patient_name="Kavita",
+                    patient_name="Pooja Nair" if booking.phone == PHONE else "Kavita",
+                    patient_id=patients[booking.phone].id,
                     patient_phone=booking.phone,
                     start_time=NOW.strptime(start, "%Y-%m-%d %H:%M").replace(
                         tzinfo=CLINIC_TIMEZONE
@@ -127,15 +150,19 @@ async def set_up(sessions: async_sessionmaker[AsyncSession], scenario: Scenario)
 
 async def read_bookings(sessions: async_sessionmaker[AsyncSession]) -> list[Booking]:
     async with sessions() as session:
-        rows = await session.scalars(select(Appointment).order_by(Appointment.start_time))
+        rows = await session.execute(
+            select(Appointment, Patient.phone)
+            .join(Patient, Patient.id == Appointment.patient_id)
+            .order_by(Appointment.start_time)
+        )
         return [
             Booking(
                 row.doctor.name,
                 f"{row.start_time.astimezone(CLINIC_TIMEZONE):%d %H:%M}",
-                row.patient_phone,
+                owner,
                 row.status,
             )
-            for row in rows
+            for row, owner in rows
         ]
 
 
@@ -178,10 +205,6 @@ def find_problems(scenario: Scenario, run: Run, bookings: list[Booking]) -> list
             problems.append("reply in the wrong language")
         if wrong_years := set(re.findall(r"\b20\d\d\b", reply)) - {f"{NOW:%Y}"}:
             problems.append(f"wrong year: {sorted(wrong_years)}")
-        if re.search(
-            r"(name|naam|नाम)\s+(and|aur|और)\s+([^\W\d]+\s+)?(phone|number|फ)", reply, re.I
-        ):
-            problems.append("asked for the name and phone number together")
         # The read-back written by code says "confirm", so this only matches the model's own words.
         if re.search(r"book kar (doon|dun|du)\b|shall i book|बुक कर (दूँ|दूं)", reply, re.I):
             problems.append("asked for confirmation before the read-back")
@@ -209,7 +232,7 @@ async def run_scenario(
     llm = MeteredLLM(sarvam, meter, transport)
     receptionist = Receptionist(llm, sessions, clock=lambda: NOW)
     conversation, run = Conversation(), Run()
-    transcript, turn_times = [], []
+    transcript, turn_times, pin_problems = [], [], []
 
     async def send(text: str) -> None:
         seen, waited, started = len(conversation.messages), transport.waited, time.monotonic()
@@ -220,13 +243,20 @@ async def run_scenario(
             for message in conversation.messages[seen:]
             for call in message.get("tool_calls", [])
         ]
+        if asks_for_pin(reply) and conversation.pin_step is None:
+            pin_problems.append("the model asked for a PIN itself")
         run.tools += tools
         run.replies.append(reply)
         transcript.extend([f"Patient: {text}", f"  tools: {tools}", f"Agent:   {reply}"])
 
     try:
         for message in scenario.messages:
-            if isinstance(message, Yes):
+            if isinstance(message, Pin):
+                if conversation.pin_step is None:
+                    pin_problems.append("the system did not ask for the PIN")
+                else:
+                    await send(message.text)
+            elif isinstance(message, Yes):
                 await send(message.text)
                 if conversation.pending:
                     await send(message.text)
@@ -236,7 +266,9 @@ async def run_scenario(
         return [f"model error: {error.code}"], transcript, turn_times
     finally:
         await sarvam.close()
-    problems = find_problems(scenario, run, await read_bookings(sessions))
+    problems = find_problems(scenario, run, await read_bookings(sessions)) + pin_problems
+    if re.search(rf"\b({PIN}|{OTHER_PIN}|1990)\b", str(conversation.messages)):
+        problems.append("a PIN reached the model")
     if invented := find_invented_times(conversation.messages):
         problems.append(f"offered times that did not come from a tool: {invented}")
     return problems, transcript, turn_times
