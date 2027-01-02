@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     # Use "production" behind HTTPS. Login cookies then only travel over HTTPS.
     environment: Literal["development", "production"] = "development"
     sarvam_api_key: SecretStr = SecretStr("")
+    # Mixed into every patient PIN before it is hashed. Changing it makes all saved PINs useless.
+    pin_secret: SecretStr = SecretStr("")
     sarvam_model: str = "sarvam-105b-conversations"
 
     # Voice calls. Shorter silence answers faster, but cuts in on slow speakers.

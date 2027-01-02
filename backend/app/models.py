@@ -28,7 +28,7 @@ class AppointmentSource(StrEnum):
     """Who made an appointment, or a change to it."""
 
     VOICE = "voice"
-    CHAT = "chat"
+    CHAT = "chat"  # Patients could type until January 2027. Old appointments keep this.
     STAFF = "staff"
     UNKNOWN = "unknown"  # Made before we recorded this
 
@@ -37,6 +37,7 @@ class AppointmentAction(StrEnum):
     BOOKED = "booked"
     RESCHEDULED = "rescheduled"
     CANCELLED = "cancelled"
+    PIN_RESET = "pin_reset"  # Staff gave the patient of this appointment a new PIN
 
 
 class StaffRole(StrEnum):
@@ -92,6 +93,7 @@ class Appointment(Base):
         ),
         Index("ix_appointments_patient_phone", "patient_phone", "start_time"),
         Index("ix_appointments_start_time", "start_time"),
+        Index("ix_appointments_patient_id", "patient_id", "start_time"),
         Index("ix_appointments_created_at", "created_at"),
         CheckConstraint(
             "source IN ('voice', 'chat', 'staff', 'unknown')", name="ck_appointments_source"
@@ -110,6 +112,9 @@ class Appointment(Base):
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(10), server_default=text("'booked'"))
     source: Mapped[str] = mapped_column(String(10), server_default=text("'unknown'"))
+    # The patient who may see and change this appointment with their PIN. None for older and
+    # staff bookings, which only staff can see.
+    patient_id: Mapped[int | None] = mapped_column(ForeignKey("patients.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -151,6 +156,46 @@ class StaffSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class Patient(Base):
+    """A patient, known by mobile number and PIN. Separate from staff, so it can never become one.
+
+    Created in the same transaction as the first booking. Nobody has proved that they own the
+    number: a real clinic should check it with a one-time code.
+    """
+
+    __tablename__ = "patients"
+    __table_args__ = (UniqueConstraint("phone", name="uq_patients_phone"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str] = mapped_column(String(13))
+    pin_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PatientSession(Base):
+    """A patient's login in one browser. Only a hash of the cookie is stored."""
+
+    __tablename__ = "patient_logins"
+    __table_args__ = (Index("ix_patient_logins_user_id", "user_id"),)
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("patients.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PinAttempts(Base):
+    """Recent wrong PINs for one mobile number or one IP address, by voice and on the website."""
+
+    __tablename__ = "pin_attempts"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)  # A keyed hash, not the number
+    failures: Mapped[int]
+    last_failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class AppointmentEvent(Base):
     """One change to an appointment. Saved in the same transaction as the change itself."""
 
@@ -159,7 +204,8 @@ class AppointmentEvent(Base):
         Index("ix_appointment_events_created_at", "created_at"),
         Index("ix_appointment_events_appointment_id", "appointment_id"),
         CheckConstraint(
-            "action IN ('booked', 'rescheduled', 'cancelled')", name="ck_appointment_events_action"
+            "action IN ('booked', 'rescheduled', 'cancelled', 'pin_reset')",
+            name="ck_appointment_events_action",
         ),
         CheckConstraint(
             "actor IN ('voice', 'chat', 'staff', 'unknown')", name="ck_appointment_events_actor"

@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator, Iterator
 from datetime import time
 
@@ -6,6 +7,8 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, delete
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+os.environ["PIN_SECRET"] = "made-up-and-only-for-these-tests-1234"  # Never the real one
 
 from app.config import get_settings
 from app.database import build_engine, get_read_session, get_session

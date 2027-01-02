@@ -40,7 +40,7 @@ def _secrets() -> tuple[str, ...]:
     except Exception:  # Broken settings must not stop an error from being shown.
         return ()
     values: set[str] = set()
-    for name in ("database_url", "test_database_url", "sarvam_api_key"):
+    for name in ("database_url", "test_database_url", "sarvam_api_key", "pin_secret"):
         value = getattr(settings, name, None)
         value = value.get_secret_value() if hasattr(value, "get_secret_value") else value
         if not value:
