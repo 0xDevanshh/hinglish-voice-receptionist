@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     voice_tts_voice: str = "aparna_hi_customer"
     voice_tts_pace: float = Field(1.0, ge=0.5, le=2.0)
     voice_max_calls: int = Field(2, ge=1, le=20)
+    # Calls a day, counted only in production: for one visitor (IP address), and for everyone.
+    voice_daily_calls_per_visitor: int = Field(2, ge=1)
+    voice_daily_calls: int = Field(20, ge=1)
 
     # Neon connection strings. SecretStr keeps them out of logs and error messages.
     database_url: SecretStr = SecretStr("")

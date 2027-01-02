@@ -101,7 +101,9 @@ async def line(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace
 
     monkeypatch.setattr(call, "LOST_CONNECTION_SECONDS", 0.5)
     monkeypatch.setattr(
-        api, "get_settings", lambda: SimpleNamespace(sarvam_api_key=SecretStr("fake"))
+        api,
+        "get_settings",
+        lambda: SimpleNamespace(sarvam_api_key=SecretStr("fake"), environment="development"),
     )
     timings = VoiceTimings(silence_warning=60, silence_limit=90)
     manager = CallManager(Receptionist(FakeLLM(), lambda: None), make_services, 1, timings)

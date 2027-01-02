@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, time
+from datetime import date, datetime, time
 from enum import StrEnum
 
 from sqlalchemy import (
@@ -227,6 +227,16 @@ class PinAttempts(Base):
     failures: Mapped[int]
     last_failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CallCount(Base):
+    """Voice calls started on one day by one IP address, or by all visitors together."""
+
+    __tablename__ = "call_counts"
+
+    day: Mapped[date] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)  # A keyed hash, or "all"
+    calls: Mapped[int]
 
 
 class AppointmentEvent(Base):

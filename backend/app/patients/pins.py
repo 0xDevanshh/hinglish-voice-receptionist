@@ -78,7 +78,7 @@ async def check_pin(
     unknown number alike, and TooManyLogins while the number or the IP address is locked.
     """
     now = now or datetime.now(UTC)
-    phone_key, ip_key = _key("phone", phone), _key("ip", _network(ip))
+    phone_key, ip_key = _key("phone", phone), address_key(ip)
     # Counted before the PIN is checked, so many requests at once cannot get extra tries.
     async with session.begin():
         await session.execute(delete(PinAttempts).where(PinAttempts.last_failed_at < now - OLD))
@@ -171,6 +171,11 @@ def _with_secret(pin: str) -> str:
 async def hash_pin(pin: str) -> str:
     """Argon2id with a random salt, so two patients with the same PIN have different hashes."""
     return await hash_password(_with_secret(pin))
+
+
+def address_key(ip: str) -> str:
+    """A keyed hash that stands for one visitor's IP address."""
+    return _key("ip", _network(ip))
 
 
 def _key(kind: str, value: str) -> str:

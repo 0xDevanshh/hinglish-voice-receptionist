@@ -155,7 +155,7 @@ Users from before departments existed cannot log in until `assign` gives them on
 - **Production:** set `ENVIRONMENT=production`, so the login cookie needs HTTPS, and
   add the website's address to `CORS_ORIGINS`. The limit for each IP address needs the
   visitor's real address, so set Uvicorn's `FORWARDED_ALLOW_IPS` to your proxy's address
-  only. Calls are open to everyone and cost money, so add a stronger limit first.
+  only. Calls are open to everyone and cost money, so check the daily limits below first.
 
 ## API
 
@@ -229,6 +229,9 @@ Everything between the browser, Sarvam and Neon runs inside the FastAPI backend.
 - **A save is never cut off** by an interruption or the end of a call.
 - **Limits:** 5 minutes a call, 2 calls at once, and a call ends after 30 seconds
   of silence. Change the number of calls with `VOICE_MAX_CALLS`.
+- **Daily limits:** in production, one visitor can start 2 calls a day, and all visitors
+  together 20. Change them with `VOICE_DAILY_CALLS_PER_VISITOR` and `VOICE_DAILY_CALLS`.
+  A visitor means one IP address, which a family, an office or a mobile network can share.
 - **Privacy:** audio is sent to Sarvam AI. This app does not record or save it.
 - **Local use only.** Calls connect directly to the backend, so calls over the
   internet would also need a TURN server.

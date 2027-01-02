@@ -218,9 +218,13 @@ class CallManager:
     def active(self) -> int:
         return len(self._calls) + self._starting
 
+    @property
+    def full(self) -> bool:
+        return self.active >= self._max_calls
+
     async def start(self, sdp: str, caller_ip: str = "unknown") -> str:
         """Answer a browser's offer. The call then runs on its own."""
-        if self.active >= self._max_calls:
+        if self.full:
             raise TooManyCalls
         if "m=audio" not in sdp:
             raise ValueError("The offer has no audio")

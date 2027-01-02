@@ -59,6 +59,8 @@ logic into Next.js.
 - While patient words are held, a turn timer must be running. Otherwise the call gets
   stuck.
 - Keep Pipecat's own logs off: they contain what patients say.
+- In production, `voice/limits.py` counts calls per day in the database before a call
+  starts. Never store a visitor's IP address, only its keyed hash.
 - Never record or save audio. Normal tests use fake speech services. Live calls cost
   money: tell me the estimate and wait for my OK first.
 

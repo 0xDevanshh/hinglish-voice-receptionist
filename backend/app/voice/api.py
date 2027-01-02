@@ -15,6 +15,7 @@ from app.llm.sarvam import SarvamLLM
 from app.patients import pins
 from app.patients.access import client_ip
 from app.staff.access import check_same_site
+from app.voice import limits
 from app.voice.call import CallManager, TooManyCalls, make_sarvam_services
 
 logger = logging.getLogger(__name__)
@@ -68,10 +69,11 @@ async def start_call(
     calls: Annotated[CallManager, Depends(get_call_manager)],
 ):
     """Open to everyone. The PIN is checked during the call, before anything is shown or saved."""
+    settings = get_settings()
     missing = [
         name
         for name, is_set in {
-            "SARVAM_API_KEY": bool(get_settings().sarvam_api_key.get_secret_value()),
+            "SARVAM_API_KEY": bool(settings.sarvam_api_key.get_secret_value()),
             "PIN_SECRET": pins.is_configured(),
         }.items()
         if not is_set
@@ -79,6 +81,18 @@ async def start_call(
     if missing:
         logger.error("voice_call outcome=not_configured missing=%s", ",".join(missing))
         return _error(503, "voice_not_configured", "Voice calls are not available right now.")
+    if settings.environment == "production" and not calls.full:  # A busy line costs no call
+        try:
+            async with open_session() as session:
+                await limits.count_call(
+                    session,
+                    client_ip(request),
+                    per_visitor=settings.voice_daily_calls_per_visitor,
+                    in_total=settings.voice_daily_calls,
+                )
+        except limits.DailyLimitReached as limit:
+            logger.info("voice_call outcome=daily_limit")
+            return _error(429, "daily_limit", str(limit))
     try:
         return CallOut(sdp=await calls.start(body.sdp, client_ip(request)))
     except TooManyCalls:
