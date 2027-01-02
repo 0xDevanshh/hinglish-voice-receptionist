@@ -2,12 +2,23 @@ import { API_URL } from "@/lib/api";
 
 export type CallState = "connecting" | "listening" | "thinking" | "speaking";
 
+/** Sent only after the booking is in the database. */
+export type SavedBooking = { id: string; doctor: string; start_time: string };
+
+/**
+ * Whether the receptionist is waiting for the PIN, and the digits it heard so far. With
+ * `check`, all four are here and the patient must say if they are right.
+ */
+export type PinState = { open: boolean; digits: string; check: boolean };
+
 /** Messages that the backend sends during a call. */
 export type ServerMessage =
   | { type: "state"; state: CallState }
   | { type: "patient"; final: boolean; text: string }
   | { type: "receptionist"; id: number; text: string }
   | { type: "interrupted"; id: number; text: string }
+  | ({ type: "pin" } & PinState)
+  | ({ type: "booked" } & SavedBooking)
   | { type: "ended"; reason: string };
 
 type Handlers = {
@@ -25,7 +36,7 @@ const END_REASONS: Record<string, string> = {
   silence: "The call ended because we could not hear you.",
   time_limit: "The call reached its 5 minute limit. You can start a new one.",
   speech_unavailable:
-    "The voice service is not working right now. Please use the text chat.",
+    "The voice service is not working right now. Please try again later.",
   error:
     "Something went wrong, so the call ended. Please check your appointment before booking again.",
 };
@@ -44,6 +55,10 @@ export class VoiceCallConnection {
   private ended = false;
 
   constructor(private handlers: Handlers) {}
+
+  get active() {
+    return !this.ended;
+  }
 
   async start() {
     try {
@@ -68,6 +83,16 @@ export class VoiceCallConnection {
     });
   }
 
+  /** Goes straight to the server over the encrypted call, and never into the transcript. */
+  sendPin(digits: string) {
+    this.send({ type: "pin", digits });
+  }
+
+  /** So that the call is not ended for silence. Never says which key it was. */
+  sendTyping() {
+    this.send({ type: "typing" });
+  }
+
   /** Safe to call more than once. */
   end(problem: string | null = null) {
     if (this.ended) return;
@@ -89,7 +114,8 @@ export class VoiceCallConnection {
     if (this.ended) return;
     const response = await fetch(`${API_URL}/voice/calls`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      // Other websites cannot add the second header, which protects against CSRF.
+      headers: { "Content-Type": "application/json", "X-Dashboard-Request": "1" },
       body: JSON.stringify({ sdp: this.peer.localDescription?.sdp }),
       signal: AbortSignal.timeout(CONNECT_LIMIT_MS),
     });
@@ -132,7 +158,9 @@ export class VoiceCallConnection {
     this.channel.onclose = () => this.end(LOST_CALL);
     this.channel.onmessage = ({ data }) => {
       const message: ServerMessage | { type: "signalling" } = JSON.parse(data);
-      if (message.type === "signalling" || this.ended) return;
+      if (message.type === "signalling") return;
+      // A booking saved in the last moment of a call is still worth showing.
+      if (this.ended && message.type !== "booked") return;
       if (message.type === "ended") {
         this.end(END_REASONS[message.reason] ?? LOST_CALL);
       } else {
@@ -183,7 +211,7 @@ async function openMicrophone(): Promise<MediaStream> {
     }
     if (name === "NotFoundError") {
       throw new CallProblem(
-        "No microphone was found. Connect one and try again, or use the text chat.",
+        "No microphone was found. Connect one and try again.",
       );
     }
     if (name === "NotReadableError") {

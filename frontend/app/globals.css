@@ -2,13 +2,21 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
-/* The patient pages follow the system's dark mode. The dashboard is always light. */
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    &:where(.auto-theme, .auto-theme *) {
-      @slot;
+/* Every page is light. This keeps the dark styles inside the shadcn/ui components off. */
+@custom-variant dark (&:is(.dark *));
+
+@theme {
+    --animate-call-ring: call-ring 2.8s ease-in-out infinite;
+    --animate-call-bar: call-bar 1.1s ease-in-out infinite;
+
+    @keyframes call-ring {
+      0%, 100% { transform: scale(0.94); opacity: 0.9; }
+      50% { transform: scale(1.06); opacity: 0.5; }
     }
-  }
+    @keyframes call-bar {
+      0%, 100% { transform: scaleY(0.4); }
+      50% { transform: scaleY(1); }
+    }
 }
 
 @theme inline {

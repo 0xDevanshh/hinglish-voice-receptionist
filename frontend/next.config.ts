@@ -9,8 +9,6 @@ const nextConfig: NextConfig = {
   agentRules: false,
   experimental: {
     agentUpgrade: false,
-    // The default of 30 seconds could cut off a slow chat reply.
-    proxyTimeout: 120_000,
   },
   turbopack: {
     rules: {
