@@ -1,79 +1,136 @@
 # Hinglish Voice Receptionist
 
-A browser-based AI receptionist for a group of hospitals. Patients speak in Hinglish to
-check free slots and to book, reschedule or cancel appointments.
+A real-time AI voice receptionist for a group of hospitals. Patients open a web page, speak
+in Hinglish, Hindi or English, and book, reschedule or cancel an appointment. Staff manage
+the same appointments in a dashboard.
 
-> **Work in progress.** Patients talk to an AI receptionist that books, reschedules
-> and cancels appointments, and see them online with their mobile number and a PIN.
-> Staff manage their own department's appointments in a dashboard.
+> **Demo project.** The hospitals and doctors are fictional. Please use fake names and
+> phone numbers. It is not a medical service.
 
-> **Use fake patient data only.** Mobile numbers are not verified, so anyone can
-> register a number that is not theirs. A real clinic should verify them with an OTP.
+## Results
 
-## Stack
+| | |
+| --- | --- |
+| Reply delay, from the end of speech to the first sound | **1.42 s median**, 2.29 s slowest ([how it was measured](#measured-delay)) |
+| Scripted conversations with the real model | **12 of 12 passed**, up from 8 of 12 in the first run ([details](#live-evaluation)) |
+| Backend tests | **568**, with no paid API calls |
 
-- **Backend:** Python 3.12, uv, FastAPI, SQLAlchemy 2, Alembic
-- **Database:** Neon PostgreSQL
-- **AI:** Sarvam `sarvam-105b-conversations`, with a hand-written tool-calling loop
-- **Voice:** Pipecat with WebRTC, Sarvam `saaras:v4` (speech to text) and
-  `bulbul:v4-flash` (text to speech)
-- **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS, shadcn/ui
+## Features
 
-## Setup on a Mac
+**For patients**
 
-You need [Homebrew](https://brew.sh).
+- Talk in the browser, interrupt at any time, and follow a live transcript.
+- Choose a hospital, department, doctor and time in conversation. Details already given are
+  not asked again.
+- Say a phone number in parts, with pauses or words like "double nine".
+- See all appointments online with a mobile number and a 4-digit PIN.
+
+**For staff**
+
+- Dashboard with today's numbers, charts, appointments, doctors and a history of changes.
+- Book for walk-in patients, reschedule, cancel, and search by phone number.
+- Each user sees only their own department. Viewers are read-only and get masked patient
+  details.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Patient["Patient's browser"] -- "voice (WebRTC)" --> STT["Sarvam speech to text"]
+    STT --> Turns["Turn handling"]
+    Turns --> Agent["Agent and its tools"]
+    Agent <--> LLM["Sarvam LLM"]
+    Agent --> TTS["Sarvam text to speech"]
+    TTS -- "voice (WebRTC)" --> Patient
+    Agent --> Booking["Booking service"]
+    Staff["Staff dashboard"] -- "HTTP" --> Booking
+    Booking --> DB[("PostgreSQL")]
+```
+
+Voice calls and the dashboard use the same booking service, so the same rules apply to both.
+
+### Design decisions
+
+- **The model cannot save anything by itself.** One tool prepares an action and the details
+  are read back. A second tool saves it, and fails unless the patient has answered since the
+  read-back finished playing. Code enforces this, not the prompt.
+- **The database prevents double booking.** A partial unique index allows one booked
+  appointment per doctor and time, even when two requests arrive together. A cancelled slot
+  can be booked again.
+- **Names are never guessed.** Hospital, department and doctor names come from the database
+  and are matched by sound, so "सिटी" finds City Hospital. An unclear name is asked again.
+- **Pauses depend on context.** A reply normally starts after 0.4 s of silence, but an
+  incomplete phone number gets a longer wait.
+- **The PIN never reaches the language model.** Code replaces it with a placeholder before
+  text reaches the model, transcript or logs.
+- **The tool-calling loop is hand-written,** without LangChain. Tests use a fake model and
+  fake speech services.
+
+## Tech stack
+
+| Part | Tools |
+| --- | --- |
+| Voice | Pipecat, WebRTC, Sarvam `saaras:v4` (speech to text), `bulbul:v4-flash` (text to speech) |
+| AI agent | Sarvam `sarvam-105b-conversations`, own tool-calling loop |
+| Backend | Python 3.12, FastAPI, SQLAlchemy 2 (async), Alembic, uv |
+| Database | PostgreSQL on Neon |
+| Frontend | Next.js (App Router), TypeScript, Tailwind CSS, shadcn/ui |
+| Quality | pytest, ruff, ESLint |
+
+```text
+backend/
+  app/agent/      conversation, tools, names, dates and safety rules
+  app/voice/      WebRTC calls, turn handling and speech services
+  app/booking/    booking rules, used by both voice and dashboard
+  app/patients/   PINs and patient login
+  app/staff/      staff login, roles and dashboard reports
+  evals/          scripted conversations with the real model
+  migrations/     database migrations
+  tests/
+frontend/
+  app/            pages: home, patient, staff login and dashboard
+  components/     interface components
+```
+
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/), Node.js 22, a free [Neon](https://neon.com)
+database and a [Sarvam AI](https://www.sarvam.ai) API key. Voice calls use paid Sarvam credits.
+
+**1. Get the code**
 
 ```sh
-brew install uv node
 git clone https://github.com/0xDevanshh/hinglish-voice-receptionist.git
 cd hinglish-voice-receptionist
 cp .env.example .env
 ```
 
-Voice calls need two values in `.env`. Never commit that file.
+**2. Fill in `.env`.** Never commit this file.
 
-- `SARVAM_API_KEY`: your key from Sarvam AI.
-- `PIN_SECRET`: a random secret that protects the patients' PINs. From `backend/`, this
-  adds one without showing it:
+| Setting | Value |
+| --- | --- |
+| `SARVAM_API_KEY` | Your Sarvam key |
+| `DATABASE_URL` | Connection string of your main Neon branch |
+| `TEST_DATABASE_URL` | Connection string of a second branch, called `test`. Tests clear it. |
+| `PIN_SECRET` | A random secret of at least 32 characters. With another one, no saved PIN works. |
 
-  ```sh
-  uv run python -c "import secrets; print('\nPIN_SECRET=' + secrets.token_urlsafe(48))" >> ../.env
-  ```
+This prints a secret that you can paste in:
 
-  Do this once, and delete any empty `PIN_SECRET=` line above it. With another secret,
-  no saved PIN works. Restart the backend after changing `.env`.
+```sh
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+```
 
-### Set up the database
-
-1. Create a [Neon](https://neon.com) project with a second branch called `test`.
-2. In `.env`, set `DATABASE_URL` to the main branch's connection string and
-   `TEST_DATABASE_URL` to the `test` branch's.
-3. Create the tables, and add 3 fictional hospitals with 4 departments each and 2 doctors
-   in every department:
+**3. Create the tables and demo data, and start the backend**
 
 ```sh
 cd backend
 uv sync
 uv run alembic upgrade head
 uv run python -m app.seed
-```
-
-The seed command is safe to run again.
-
-### Run the backend
-
-```sh
-cd backend
-uv sync
 uv run uvicorn app.main:app --reload
 ```
 
-Check it at <http://localhost:8000/health>. The API is
-described at <http://localhost:8000/docs>.
-
-### Run the frontend
-
-In a second terminal, from the project root:
+**4. Start the website** in a second terminal, from the project folder
 
 ```sh
 cd frontend
@@ -81,191 +138,19 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:3000> and click **Talk to receptionist**. Please use fake names
-and phone numbers.
+Open <http://localhost:3000> and click **Talk to receptionist**. Restart the backend after
+changing `.env`.
 
-Next.js passes API requests to `http://localhost:8000` by default. To change that, copy
-`frontend/.env.example` to `frontend/.env.local` and edit it.
-
-## Patients and PINs
-
-Anyone can call without logging in. The receptionist asks for a mobile number and a
-4-digit PIN before it saves or shows anything.
-
-- **New number:** the patient chooses a PIN. The patient and the first booking are saved
-  together, or not at all.
-- **Known number:** the PIN must match before the patient can book, find, move or cancel.
-  Code limits every tool to that patient, whatever the AI model asks for.
-- **Online:** at <http://localhost:3000/login>, the number and PIN show that patient's
-  appointments.
-- **Private:** the PIN can be spoken or typed on the screen. Code handles it, and replaces
-  it with a placeholder before text reaches the AI model, transcript or logs. A spoken PIN
-  still goes to Sarvam as audio. A typed one does not.
-- **Storage:** only an Argon2 hash is saved, mixed with `PIN_SECRET`. There are only 10,000
-  PINs, so without a secret kept outside the database, leaked hashes would be easy to guess.
-- **Lock:** 5 wrong PINs lock a number for 15 minutes, counting calls and the website
-  together. Each IP address also has a limit.
-- **One PIN for all hospitals:** a patient sees their bookings from every hospital.
-- **Forgotten PIN:** only the owner can reset it, with a command, because it opens bookings
-  at every hospital. From `backend/`, run `uv run python -m app.patients.reset_pin`. The new
-  PIN is shown once, and the patient is logged out everywhere.
-
-Known limits: anyone can lock a number by trying wrong PINs, slow guessing over many days
-is still possible, and a caller can find out whether a number is registered.
-
-Bookings made by staff, and those from before PINs, are visible only to that department's
-staff.
-
-## Staff dashboard
-
-Staff log in at <http://localhost:3000/staff> with their hospital, department, email and
-password. All four must match. There is no public sign-up. Create users yourself, from
-`backend/`. Each command asks for what it needs:
+**5. Create a dashboard user** from `backend/`, then log in at <http://localhost:3000/staff>
 
 ```sh
-uv run python -m app.staff.users create
+uv run python -m app.staff.users create           # asks for everything it needs
 uv run python -m app.staff.users assign           # move a user to a department
 uv run python -m app.staff.users reset-password   # also logs the user out everywhere
-uv run python -m app.staff.users create-demo      # the public demo login
+uv run python -m app.staff.users create-demo      # public, read-only demo login
 ```
 
-Users from before departments existed cannot log in until `assign` gives them one.
-
-| Role | Can do in their own department |
-| --- | --- |
-| `staff` | See, book, reschedule and cancel appointments, and search by phone number |
-| `viewer` | See everything except full patient names and phone numbers, and change nothing |
-
-- **One department only.** The backend takes the department from the login, never from the
-  request. Anything in another department gets the same answer as something that does not
-  exist.
-- **Masking** happens on the server, so a viewer's browser never receives the full details.
-- **The demo login is public.** Its email and password are in
-  `backend/app/staff/accounts.py`, and it is always a viewer. Never create it in a
-  database with real patients.
-- **Login:** passwords are hashed with Argon2. The session is stored in the database
-  and its cookie cannot be read by JavaScript. It ends after 1 hour without use or 8
-  hours in total. Five attempts in 15 minutes block that email for a while.
-- **One address:** the browser calls `/api/*` on the website, and Next.js passes the
-  request on to FastAPI, which checks the login and role every time.
-- **Activity** shows who booked, moved or cancelled an appointment: the
-  voice agent, staff, or the chat agent for bookings from the old text chat. Viewers do
-  not see which staff member it was.
-- **Automatic refresh** runs every 15 seconds and stops while the tab is hidden.
-- **Production:** set `ENVIRONMENT=production`, so the login cookie needs HTTPS, and
-  add the website's address to `CORS_ORIGINS`. The limit for each IP address needs the
-  visitor's real address, so set Uvicorn's `FORWARDED_ALLOW_IPS` to your proxy's address
-  only. Calls are open to everyone and cost money, so check the daily limits below first.
-
-## API
-
-These endpoints need a staff or viewer login, and cover only that user's department:
-
-| Action | Endpoint | Role |
-| --- | --- | --- |
-| Overview numbers | `GET /dashboard/summary` | any |
-| Doctors with schedules | `GET /dashboard/doctors` | any |
-| History of changes | `GET /dashboard/activity` | any |
-| List doctors | `GET /doctors` | any |
-| Free slots | `GET /doctors/{doctor_id}/slots?date=YYYY-MM-DD` | any |
-| List appointments | `GET /appointments` | any |
-| Book | `POST /appointments` | staff |
-| Search by phone | `POST /appointments/search` | staff |
-| Reschedule | `POST /appointments/{appointment_id}/reschedule` | staff |
-| Cancel | `POST /appointments/{appointment_id}/cancel` | staff |
-
-These are for patients:
-
-| Action | Endpoint | Login |
-| --- | --- | --- |
-| Hospitals, departments and doctors | `GET /public/hospitals` | none |
-| Start a voice call | `POST /voice/calls` | none, the call asks for the PIN |
-| Log in | `POST /patient/auth/login` | number and PIN |
-| Own appointments | `GET /patient/appointments` | patient |
-
-- Slots are 30 minutes, and times are returned in Asia/Kolkata.
-- Phone numbers go in the request body, never in the URL.
-- A `503` means the result is unknown. Check the appointments before trying again.
-
-## The agent
-
-- **One question at a time:** hospital, department, doctor, then date and time. Anything the
-  patient already said is not asked again.
-- **Names are never guessed.** They come from the database and are matched by sound, so
-  "सिटी" finds City Hospital. If a name is unclear, or the patient has not picked one, code
-  refuses it and the agent asks. Changing the hospital clears the choices after it.
-- **Nothing is saved without a yes.** A "prepare" tool only stores a pending
-  action, and the details are read back. The "confirm" tool fails unless the
-  patient has answered since then. Code enforces this, not the prompt.
-- **Logs** contain tool names, results and timings, but no messages, names or
-  phone numbers. Connection details and keys are hidden by `app/redaction.py`.
-- **Privacy:** what patients say is sent to Sarvam AI, which keeps workspace data until
-  you set a retention period in its dashboard.
-- **Emergencies:** clear emergency words always get the advice to call 112, even
-  if the model is down. This is a demo and not a medical service.
-
-## Voice receptionist
-
-```mermaid
-flowchart LR
-    Browser["Browser: microphone and speaker"] -- "audio (WebRTC)" --> STT["Sarvam speech to text"]
-    STT -- text --> Turns["Turn handling: pauses, interruptions, phone numbers"]
-    Turns --> Agent["Agent and its tools"]
-    Keypad["On-screen PIN keypad"] --> Turns
-    Agent --> Booking["Booking service"] --> DB[("Neon PostgreSQL")]
-    Agent <--> LLM["Sarvam LLM"]
-    Agent -- "reply" --> TTS["Sarvam text to speech"]
-    TTS -- "audio (WebRTC)" --> Browser
-```
-
-Everything between the browser, Sarvam and Neon runs inside the FastAPI backend.
-
-- **A "haan" counts only after the whole read-back has played.** If the patient
-  interrupts it, nothing is saved and the details are read again.
-- **Phone numbers can be spoken in parts.** An incomplete number gets a longer
-  pause, and then the receptionist says which digits it heard.
-- **Another date needs a yes.** If the day is closed or full, code stops any
-  other date until the patient has heard about it and agreed.
-- **A save is never cut off** by an interruption or the end of a call.
-- **Limits:** 5 minutes a call, 2 calls at once, and a call ends after 30 seconds
-  of silence. Change the number of calls with `VOICE_MAX_CALLS`.
-- **Daily limits:** in production, one visitor can start 2 calls a day, and all visitors
-  together 20. Change them with `VOICE_DAILY_CALLS_PER_VISITOR` and `VOICE_DAILY_CALLS`.
-  A visitor means one IP address, which a family, an office or a mobile network can share.
-- **Privacy:** audio is sent to Sarvam AI. This app does not record or save it.
-- **Local use only.** Calls connect directly to the backend, so calls over the
-  internet would also need a TURN server.
-
-### Measured delay
-
-From the moment the patient stops speaking until the browser plays the reply,
-measured in Chrome on one 150-second test call with generated speech (11 turns,
-January 2027, before PINs and hospitals were added):
-
-| | Time |
-| --- | --- |
-| **Median** (target: under 1.5 s) | **1.42 s** |
-| Slowest | 2.29 s |
-
-Typical parts of one reply: about 0.1 s for the final text, 0.2 s for the agent
-(0.5 s or more when it uses the database), and 0.2 s for the first sound. Most of
-the rest is the 0.4 s of silence that shows the patient has finished, plus
-detecting it, the network and audio buffering. An earlier test measured a median
-of 1.63 s, so expect it to vary.
-
-### Live evaluation
-
-Twelve scripted text conversations with the real model. They use fake patients and the
-test database, and they cost money. All 12 passed in the last run, which was before PINs
-and hospitals were added. The updated conversations have not been run with the real model yet.
-
-```sh
-cd backend
-uv run python -m evals.run          # shows the estimate only
-uv run python -m evals.run --run    # runs them, and stops at Rs 15
-```
-
-## Checks
+## Tests
 
 ```sh
 # In backend/
@@ -278,3 +163,95 @@ uv run ruff format --check .
 npm run lint
 npm run build
 ```
+
+### Live evaluation
+
+Twelve scripted text conversations with the real model check the saved data and tool calls,
+not the exact wording. They cover bookings in three languages, a taken slot, a closed day, a
+medical question, an emergency and an attempt to break the rules.
+
+The 12 of 12 result is from before PINs and hospitals were added. The conversations have been
+updated since, but not yet run again with the real model. Running them costs money:
+
+```sh
+uv run python -m evals.run          # shows the estimate only
+uv run python -m evals.run --run    # runs them, and stops at Rs 15
+```
+
+### Measured delay
+
+Measured in Chrome on one 150-second local test call with generated speech: 11 turns, from
+the moment the patient stops speaking until the browser plays the reply. This was also before
+PINs and hospitals were added. An earlier call had a median of 1.63 s, so expect it to vary.
+
+| Part of a typical reply | Time |
+| --- | --- |
+| Waiting for silence, plus the network and audio buffering | about 0.9 s |
+| Final text from speech to text | about 0.1 s |
+| Agent | about 0.2 s, or 0.5 s and more with the database |
+| First sound from text to speech | about 0.2 s |
+
+## Security and privacy
+
+- **PINs and passwords** are stored as Argon2 hashes. PINs are also mixed with `PIN_SECRET`,
+  because there are only 10,000 of them.
+- **Wrong tries:** 5 wrong PINs lock a number for 15 minutes, counting calls and the website
+  together. Staff logins are limited too.
+- **Sessions** are kept in the database, with a cookie that JavaScript cannot read. Requests
+  that change data are protected against CSRF.
+- **Access** is checked by the backend on every request. Another department's record gets the
+  same answer as one that does not exist.
+- **Logs** contain tool names, results and timings, but no messages, names or phone numbers.
+- **Audio** goes to Sarvam AI for processing. This app does not record it. Sarvam keeps
+  workspace data until you set a retention period in its dashboard.
+- **Emergencies:** clear emergency words always get the advice to call 112.
+
+### Known limits
+
+- Mobile numbers are not verified. A real clinic should verify them with an OTP.
+- Anyone can lock a number by trying wrong PINs, slow guessing over many days is possible,
+  and a caller can find out whether a number is registered.
+- A forgotten PIN can only be reset by the owner, with
+  `uv run python -m app.patients.reset_pin`, because it opens bookings at every hospital.
+- Calls have only been tested on a local computer. Over the internet, some networks would
+  need a TURN server.
+
+## Running it in production
+
+- Set `ENVIRONMENT=production`, so that login cookies need HTTPS and daily call limits apply.
+- Add the website's address to `CORS_ORIGINS`.
+- Set Uvicorn's `FORWARDED_ALLOW_IPS` to your proxy's address only. The limits for each
+  visitor need the real IP address.
+- Run one backend process. Active calls are kept in its memory.
+- The demo login's password is public, in `backend/app/staff/accounts.py`. Never create that
+  login in a database with real patients.
+
+| Call limit | Default | Setting |
+| --- | --- | --- |
+| Calls at once | 2 | `VOICE_MAX_CALLS` |
+| Calls a day for one visitor (IP address) | 2 | `VOICE_DAILY_CALLS_PER_VISITOR` |
+| Calls a day in total | 20 | `VOICE_DAILY_CALLS` |
+| Length of one call | 5 minutes | fixed |
+
+[`.env.example`](.env.example) lists all backend settings. The website finds the backend
+through `BACKEND_URL`, described in [`frontend/.env.example`](frontend/.env.example).
+
+## API
+
+With the backend running, the full API is described at <http://localhost:8000/docs>.
+
+| Action | Endpoint | Login |
+| --- | --- | --- |
+| Hospitals, departments and doctors | `GET /public/hospitals` | none |
+| Start a voice call | `POST /voice/calls` | none, the call asks for the PIN |
+| Patient login | `POST /patient/auth/login` | number and PIN |
+| Own appointments | `GET /patient/appointments` | patient |
+| Overview, doctors and history | `GET /dashboard/summary`, `/dashboard/doctors`, `/dashboard/activity` | staff or viewer |
+| Doctors and free slots | `GET /doctors`, `GET /doctors/{doctor_id}/slots` | staff or viewer |
+| List appointments | `GET /appointments` | staff or viewer |
+| Book | `POST /appointments` | staff |
+| Search by phone | `POST /appointments/search` | staff |
+| Reschedule or cancel | `POST /appointments/{appointment_id}/reschedule`, `/cancel` | staff |
+
+Slots are 30 minutes, and times are in Asia/Kolkata. Phone numbers are never in a URL. A `503`
+from a booking means the result is unknown, so check the appointments before trying again.
