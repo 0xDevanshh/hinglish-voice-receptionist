@@ -77,3 +77,45 @@ def write_spoken_digits(text: str, *, min_digits: int = MIN_DIGITS) -> str:
         repeat, tens, run_end = 1, word in _TENS, token.end()
     finish_run()
     return "".join(result) + text[position:]
+
+
+# Used for phone numbers and PINs, which patients often say in parts.
+# No \b next to Devanagari: Python does not count its vowel signs as letters.
+_ENDING = re.compile(
+    r"[\s,.।]*(है|हैं|\bhai|\bis|और|\baur|\band|जी|\bji|\bdouble|\btriple|डबल|ट्रिपल)[\s,.।?!]*$",
+    re.IGNORECASE,
+)
+# "दो" is also "please do", as in "बता दो". After another word it is not the digit 2.
+PLEASE_DO = re.compile(r"(?<=[^\s\d,.।\-])\s+(दो|do)[\s,.।?!]*$", re.IGNORECASE)
+REPEAT = re.compile(r"(\bdouble|\btriple|डबल|ट्रिपल)[\s,.।]*$", re.IGNORECASE)
+_LAST_DIGITS = re.compile(r"\d[\d\s,.।\-–]*$")
+# After one of these, the earlier digits no longer count.
+CORRECTION = re.compile(
+    r"नहीं|नही|ग़?लत|सॉरी|फिर से|दोबारा|दुबारा|शुरू"
+    r"|\b(nahi|nahin|no|galat|wrong|sorry|phir se|fir se|dobara|again|shuru|start over|actually)\b",
+    re.IGNORECASE,
+)
+START_AGAIN = re.compile(
+    r"ग़?लत|फिर से|दोबारा|दुबारा|शुरू|^(नहीं[\s,.।]*)+$"
+    r"|\b(galat|wrong|phir se|fir se|dobara|again|shuru|start over)\b|^((no|nahi)[\s,.।]*)+$",
+    re.IGNORECASE,
+)
+
+
+def split_digits(text: str, *, collecting: bool) -> tuple[str, str]:
+    """Split into the words before the last number, and that number's digits."""
+    please = PLEASE_DO.search(text)
+    if please and not has_digits(text.split()[-2]):
+        return text, ""
+    text = write_spoken_digits(text, min_digits=1 if collecting else 4)
+    while (shorter := _ENDING.sub("", text)) != text:
+        text = shorter
+    match = _LAST_DIGITS.search(text)
+    if not match:
+        return text, ""
+    digits = "".join(str(int(char)) for char in match.group() if char.isdecimal())
+    return text[: match.start()].strip(), digits
+
+
+def has_digits(text: str) -> bool:
+    return any(char.isdecimal() for char in write_spoken_digits(text, min_digits=1))
