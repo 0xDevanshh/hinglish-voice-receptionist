@@ -1,46 +1,68 @@
 import type { Metadata } from "next";
-import { HeartPulse } from "lucide-react";
 import { redirect } from "next/navigation";
-import { Suspense } from "react";
 import { LoginForm } from "@/components/login-form";
-import { findUser } from "@/lib/server/backend";
+import { LoginEnded, LoginPage } from "@/components/login-page";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { pageAfterLogin } from "@/lib/login";
+import { findPatient } from "@/lib/server/backend";
 
-export const metadata: Metadata = { title: "Staff login" };
+export const metadata: Metadata = { title: "My appointments: login" };
 
-export default function LoginPage({ searchParams }: PageProps<"/login">) {
+export default function PatientLoginPage({ searchParams }: PageProps<"/login">) {
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-background px-4 py-10">
-      <div className="w-full max-w-sm">
-        <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <span className="flex size-11 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-            <HeartPulse aria-hidden className="size-6" />
-          </span>
-          <div>
-            <h1 className="text-xl font-semibold">Clinic staff login</h1>
-            <p className="text-sm text-muted-foreground">
-              Manage appointments booked by voice, chat and at the desk.
-            </p>
-          </div>
-        </div>
-        <Suspense>
-          <SessionNotice searchParams={searchParams} />
-        </Suspense>
-        <LoginForm />
-      </div>
-    </main>
+    <LoginPage
+      title="See your appointments"
+      text="Use the mobile number and PIN from your booking call."
+    >
+      <PatientLogin searchParams={searchParams} />
+    </LoginPage>
   );
 }
 
-async function SessionNotice({
-  searchParams,
-}: Pick<PageProps<"/login">, "searchParams">) {
+async function PatientLogin({ searchParams }: Pick<PageProps<"/login">, "searchParams">) {
+  const query = await searchParams;
+  const next = pageAfterLogin("patient", query.next);
   // If the backend is not running, still show the form, which explains the problem.
-  const user = await findUser().catch(() => null);
-  if (user) redirect("/dashboard");
-  if (!(await searchParams).ended) return null;
+  if (await findPatient().catch(() => null)) redirect(next);
+
   return (
-    <p role="status" className="mb-4 rounded-lg bg-accent px-4 py-3 text-sm">
-      Your login has ended. Please log in again.
-    </p>
+    <>
+      {query.ended && <LoginEnded />}
+      <LoginForm path="/patient/auth/login" next={next}>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor="phone">Mobile number</Label>
+          <Input
+            id="phone"
+            name="phone"
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel-national"
+            required
+            maxLength={20}
+            className="h-10"
+          />
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor="pin">4-digit PIN</Label>
+          <Input
+            id="pin"
+            name="pin"
+            type="password"
+            inputMode="numeric"
+            autoComplete="off"
+            pattern="[0-9]{4}"
+            title="4 digits"
+            required
+            maxLength={4}
+            className="h-10 tracking-[0.5em]"
+          />
+        </div>
+      </LoginForm>
+      <p className="text-sm text-muted-foreground">
+        New here? You choose your PIN when you book in a call. If you forgot it, the clinic’s
+        staff can give you a new one.
+      </p>
+    </>
   );
 }

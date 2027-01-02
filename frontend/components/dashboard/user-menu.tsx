@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { callApi, errorMessage, openFresh } from "@/lib/client-api";
+import { loginUrl } from "@/lib/login";
 import type { User } from "@/lib/types";
 
 const ROLES = {
@@ -23,7 +24,7 @@ export function UserMenu({ user }: { user: User }) {
   async function logOut() {
     try {
       await callApi({ path: "/auth/logout", method: "POST" });
-      openFresh("/login");
+      openFresh(loginUrl("staff"));
     } catch (error) {
       toast.error(errorMessage(error));
     }

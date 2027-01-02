@@ -1,6 +1,9 @@
 /** What the backend sends. Viewers can look at everything but change nothing. */
 export type User = { email: string; role: "staff" | "viewer" };
 
+/** A patient who logged in with this mobile number and a PIN. */
+export type PatientUser = { phone: string };
+
 export type Status = "booked" | "cancelled";
 export type Source = "voice" | "chat" | "staff" | "unknown";
 
@@ -15,6 +18,7 @@ export type Appointment = {
   status: Status;
   source: Source;
   can_change: boolean;
+  can_reset_pin: boolean;
 };
 
 export type Page<T> = {
@@ -35,14 +39,17 @@ export type Summary = {
   upcoming: Appointment[];
 };
 
+/** Weekday 0 is Monday. Times are clinic times, such as "14:00:00". */
+export type Period = { weekday: number; start_time: string; end_time: string };
+
 export type DoctorOverview = Doctor & {
-  schedule: { weekday: number; start_time: string; end_time: string }[];
+  schedule: Period[];
   free_slots_today: string[];
 };
 
 export type ActivityEvent = {
   id: number;
-  action: "booked" | "rescheduled" | "cancelled";
+  action: "booked" | "rescheduled" | "cancelled" | "pin_reset";
   actor: Source;
   staff_email: string | null;
   patient_name: string;
@@ -50,6 +57,25 @@ export type ActivityEvent = {
   old_start_time: string | null;
   new_start_time: string | null;
   created_at: string;
+};
+
+/** What anyone may see on the home page. */
+export type PublicDoctor = { name: string; speciality: string; schedule: Period[] };
+
+/** One of the patient's own appointments. */
+export type MyBooking = {
+  doctor_name: string;
+  speciality: string;
+  start_time: string;
+  patient_name: string;
+  patient_phone: string;
+  status: Status;
+};
+
+export type MyAppointments = {
+  upcoming: MyBooking[];
+  past: MyBooking[];
+  cancelled: MyBooking[];
 };
 
 export type FreeSlots = { doctor_id: number; date: string; slots: string[] };

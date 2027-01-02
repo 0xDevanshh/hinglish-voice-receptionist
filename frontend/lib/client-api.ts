@@ -1,4 +1,5 @@
 import { API_URL } from "@/lib/api";
+import { loginUrl } from "@/lib/login";
 
 export type ApiRequest = { path: string; body?: unknown; method?: "POST" };
 
@@ -42,14 +43,15 @@ export async function callApi<T>(
   const answer = await response.json().catch(() => null);
   if (response.ok && answer !== null) return answer as T;
   if (response.status === 401 && answer?.error === "not_logged_in") {
-    openFresh("/login?ended=1");
+    openFresh(
+      loginUrl(path.startsWith("/patient") ? "patient" : "staff", { ended: true }),
+    );
   }
   throw new ApiError(answer?.error ?? "no_answer", answer?.message ?? NO_ANSWER);
 }
 
 /** Load a whole new page, so that nothing from the previous user stays in memory. */
 export function openFresh(path: string) {
-
   window.location.assign(path);
 }
 
