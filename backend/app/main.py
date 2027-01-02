@@ -6,8 +6,6 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import add_dashboard_api
-from app.chat import close_llm
-from app.chat import router as chat_router
 from app.config import get_settings
 from app.database import close_engine
 from app.redaction import install as hide_secrets
@@ -24,7 +22,6 @@ hide_secrets()
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
     await close_calls()
-    await close_llm()
     await close_engine()
 
 
@@ -36,7 +33,6 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
 )
 add_dashboard_api(app)
-app.include_router(chat_router)
 app.include_router(voice_router)
 
 

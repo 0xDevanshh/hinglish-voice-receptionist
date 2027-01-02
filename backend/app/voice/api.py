@@ -8,12 +8,25 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.chat import get_receptionist
+from app.agent.receptionist import Receptionist
 from app.config import get_settings
+from app.database import open_read_session, open_session
+from app.llm.sarvam import SarvamLLM
 from app.voice.call import CallManager, TooManyCalls, make_sarvam_services
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+@lru_cache
+def get_llm() -> SarvamLLM:
+    settings = get_settings()
+    return SarvamLLM(settings.sarvam_api_key.get_secret_value(), settings.sarvam_model)
+
+
+@lru_cache
+def get_receptionist() -> Receptionist:
+    return Receptionist(get_llm(), open_session, open_read_session=open_read_session)
 
 
 @lru_cache
@@ -25,9 +38,16 @@ def get_call_manager() -> CallManager:
 
 
 async def close_calls() -> None:
+    """End the calls, let running saves finish, and close the model's connection."""
     if get_call_manager.cache_info().currsize:
         await get_call_manager().close()
         get_call_manager.cache_clear()
+    if get_receptionist.cache_info().currsize:
+        await get_receptionist().finish_saves()
+        get_receptionist.cache_clear()
+    if get_llm.cache_info().currsize:
+        await get_llm().close()
+        get_llm.cache_clear()
 
 
 class CallIn(BaseModel):

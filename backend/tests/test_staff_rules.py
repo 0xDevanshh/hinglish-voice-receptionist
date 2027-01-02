@@ -15,7 +15,6 @@ from tests.dashboard import make_client
 # Patients need these, and the login itself. Everything else needs a login.
 OPEN = {
     ("get", "/health"),
-    ("post", "/chat"),
     ("post", "/voice/calls"),
     ("post", "/auth/login"),
     ("post", "/auth/logout"),
@@ -25,6 +24,7 @@ OPEN = {
 def protected_endpoints() -> list[tuple[str, str]]:
     found = {(m, path) for path, item in app.openapi()["paths"].items() for m in item}
     assert OPEN < found
+    assert not any("chat" in path for _, path in found)  # Patients only use voice now.
     return sorted(found - OPEN)
 
 
