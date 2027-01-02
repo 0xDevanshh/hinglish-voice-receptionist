@@ -9,7 +9,7 @@ from app.agent.conversation import Conversation
 from app.agent.receptionist import Receptionist
 from app.booking.service import CLINIC_TIMEZONE
 from app.llm.base import LLMReply
-from tests.fake_clinic import no_database, patch_clinic
+from tests.fake_clinic import PATIENT, no_database, patch_clinic
 from tests.fake_llm import FakeLLM, call, say
 from tests.test_voice import phone_call
 
@@ -44,7 +44,7 @@ def clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 class Chat:
     def __init__(self) -> None:
         self.llm = FakeLLM()
-        self.conversation = Conversation()
+        self.conversation = Conversation(PATIENT)
         self.agent = Receptionist(self.llm, no_database, clock=lambda: NOW)
 
     async def send(self, text: str, *steps: object) -> str:

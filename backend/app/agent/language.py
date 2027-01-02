@@ -103,6 +103,17 @@ def refuses(text: str) -> bool:
     return bool(_REFUSES.search(text)) and not _AGREES.search(text)
 
 
+def declines(text: str) -> bool:
+    """True if there is any no in it, such as "sahi nahi hai". Stricter than `refuses`."""
+    return bool(_REFUSES.search(text) or _FORBIDS.search(text))
+
+
+def agrees(text: str) -> bool:
+    """True for a yes without any no, such as "haan, sahi hai"."""
+    yes = _AGREES.search(text) or re.search(r"\bji\b|जी(?![\u0900-\u097F])", text, re.IGNORECASE)
+    return bool(yes) and not declines(text)
+
+
 _ACCEPTS_DATE = re.compile(
     r"\b(ji|chalega|chalegi|chal jayega|done|fine|works|\d{1,2}(:\d\d)? ?(baje|am|pm|a\.m|p\.m))\b"
     r"|जी(?![\u0900-\u097F])|चलेगा|चलेगी|चल जाएगा|\d ?बजे",
@@ -194,6 +205,18 @@ def asks_to_confirm(text: str) -> bool:
     return _ASKS_TO_CONFIRM.search(text) is not None
 
 
+_ASKS_FOR_PIN = re.compile(
+    r"(\bpin\b|पिन).{0,30}(bata|bol|dij|de dein|chun|tell|say|give|enter|choose|बता|बोल|दीजि|चुन)"
+    r"|(tell|say|give|enter|choose|what is).{0,30}\bpin\b",
+    re.IGNORECASE,
+)
+
+
+def asks_for_pin(text: str) -> bool:
+    """Only code may ask for a PIN, because only code may hear the answer."""
+    return _ASKS_FOR_PIN.search(text) is not None
+
+
 def in_wrong_language(text: str, language: Language) -> bool:
     """True only for a clear mismatch, so a single word such as "Ji" is fine in any language."""
     if re.search(r"[\u0900-\u097F]", text):
@@ -278,6 +301,75 @@ _SENTENCES: dict[str, dict[Language, str]] = {
         Language.ENGLISH: "Yes, your appointment is cancelled.",
         Language.HINGLISH: "Ji, aapki appointment cancel ho chuki hai.",
         Language.HINDI: "जी, आपकी अपॉइंटमेंट कैंसल हो चुकी है।",
+    },
+    # The PIN itself is never said. What we heard is only shown on the screen.
+    "ask_pin_book": {
+        Language.ENGLISH: "If you have booked before, please say the same 4 digit PIN. If not, "
+        "choose a new one. You can also type it on the screen.",
+        Language.HINGLISH: "Agar aapne pehle book kiya hai, toh wahi 4 digit ka PIN boliye. Nahi "
+        "toh naya PIN chuniye. Aap screen par type bhi kar sakte hain.",
+        Language.HINDI: "अगर आपने पहले book किया है, तो वही 4 digit का PIN बोलिए। नहीं तो नया PIN "
+        "चुनिए। आप screen पर type भी कर सकते हैं।",
+    },
+    "ask_pin_find": {
+        Language.ENGLISH: "Please say your 4 digit PIN, or type it on the screen.",
+        Language.HINGLISH: "Kripya apna 4 digit ka PIN boliye, ya screen par type kijiye.",
+        Language.HINDI: "कृपया अपना 4 digit का PIN बोलिए, या screen पर type कीजिए।",
+    },
+    "ask_pin_again": {
+        Language.ENGLISH: "Nothing is booked yet. Please give me the PIN for your number once "
+        "more.",
+        Language.HINGLISH: "Abhi booking nahi hui hai. Kripya apne number ka PIN ek baar phir "
+        "boliye.",
+        Language.HINDI: "अभी booking नहीं हुई है। कृपया अपने number का PIN एक बार फिर बोलिए।",
+    },
+    "pin_check": {
+        Language.ENGLISH: "The PIN I heard is on your screen. Is it right?",
+        Language.HINGLISH: "Maine jo PIN suna, woh screen par hai. Kya woh sahi hai?",
+        Language.HINDI: "मैंने जो PIN सुना, वह screen पर है। क्या वह सही है?",
+    },
+    "pin_incomplete": {
+        Language.ENGLISH: "I heard {count} of the 4 digits. Please say the other {missing}.",
+        Language.HINGLISH: "Maine PIN ke {count} digit sune. Baaki {missing} digit boliye.",
+        Language.HINDI: "मैंने PIN के {count} digit सुने। बाकी {missing} digit बोलिए।",
+    },
+    "pin_too_long": {
+        Language.ENGLISH: "A PIN has exactly 4 digits. Please say the whole PIN again.",
+        Language.HINGLISH: "PIN mein sirf 4 digit hote hain. Kripya poora PIN phir se boliye.",
+        Language.HINDI: "PIN में सिर्फ़ 4 digit होते हैं। कृपया पूरा PIN फिर से बोलिए।",
+    },
+    "pin_start_again": {
+        Language.ENGLISH: "No problem. Please say the whole PIN again, or type it on the screen.",
+        Language.HINGLISH: "Koi baat nahi. Poora PIN phir se boliye, ya screen par type kijiye.",
+        Language.HINDI: "कोई बात नहीं। पूरा PIN फिर से बोलिए, या screen पर type कीजिए।",
+    },
+    "pin_weak": {
+        Language.ENGLISH: "That PIN is too easy to guess. Please choose another 4 digit PIN.",
+        Language.HINGLISH: "Yeh PIN bahut aasan hai. Kripya koi doosra 4 digit ka PIN chuniye.",
+        Language.HINDI: "यह PIN बहुत आसान है। कृपया कोई दूसरा 4 digit का PIN चुनिए।",
+    },
+    "pin_wrong": {
+        Language.ENGLISH: "The mobile number or PIN is not correct. Please say the PIN again, or "
+        "tell me if the number is different.",
+        Language.HINGLISH: "Mobile number ya PIN sahi nahi hai. Kripya PIN phir se boliye, ya "
+        "number alag ho toh bataiye.",
+        Language.HINDI: "Mobile number या PIN सही नहीं है। कृपया PIN फिर से बोलिए, या number अलग हो तो "
+        "बताइए।",
+    },
+    "pin_locked": {
+        Language.ENGLISH: "There were too many wrong tries, so nothing was changed. Please try "
+        "again after 15 minutes, or ask the clinic's staff.",
+        Language.HINGLISH: "Bahut baar galat PIN diya gaya hai, isliye kuch badla nahi gaya. "
+        "Kripya 15 minute baad koshish kijiye, ya clinic ke staff se baat kijiye.",
+        Language.HINDI: "बहुत बार गलत PIN दिया गया है, इसलिए कुछ बदला नहीं गया। कृपया 15 minute बाद "
+        "कोशिश कीजिए, या clinic के staff से बात कीजिए।",
+    },
+    "pin_problem": {
+        Language.ENGLISH: "Sorry, I could not check the PIN because of a technical problem. Please "
+        "say it once more.",
+        Language.HINGLISH: "Maaf kijiye, technical dikkat ki wajah se PIN check nahi hua. Kripya "
+        "ek baar phir boliye.",
+        Language.HINDI: "माफ़ कीजिए, तकनीकी दिक्कत की वजह से PIN check नहीं हुआ। कृपया एक बार फिर बोलिए।",
     },
     "not_saved": {
         Language.ENGLISH: "Sorry, there was a technical problem and this is not saved yet. "

@@ -25,13 +25,16 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
+from sqlalchemy.exc import OperationalError
 
 from app.agent.receptionist import Receptionist
 from app.booking import service
+from app.booking.errors import SlotUnavailable
 from app.booking.service import CLINIC_TIMEZONE
 from app.models import Doctor
 from app.voice.receptionist import PlaybackTracker, VoiceReceptionist, VoiceTimings
 from app.voice.speech import SPEECH_CHARACTERS_PER_SECOND
+from tests.fake_clinic import PATIENT
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = pytest.mark.anyio
@@ -42,6 +45,7 @@ SPEED = 50
 TIMINGS = VoiceTimings(
     filler_after=0.15,
     phone_pause=0.5,
+    late_pin_words=1,
     unfinished_pause=0.1,
     transcript_wait=0.1,
     unchanged_words=0.3,
@@ -87,6 +91,7 @@ class Phone:
         self.voice = VoiceReceptionist(
             self.agent, on_end=self._end, timings=timings, notify=self._notify
         )
+        self.voice.conversation.patient = PATIENT  # Most tests start after the PIN
         self.speaker = FakeSpeaker()
         self.worker = PipelineWorker(
             Pipeline([self.voice, self.speaker, PlaybackTracker(self.voice)]),
@@ -145,7 +150,9 @@ class Phone:
 
     async def ask(self, text: str, *steps: object) -> str:
         """Say something, and wait for the whole answer. Returns the last sentence spoken."""
+        before = len(self.speaker.started)
         await self.says(text, *steps)
+        await self.until(lambda: len(self.speaker.started) > before)
         await self.quiet()
         return self.speaker.started[-1]
 
@@ -206,10 +213,11 @@ def clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     async def check_slot(_: Any, doctor_id: int, start_time: datetime, *, now: datetime):
         return Doctor(id=doctor_id, name="Dr. Asha Verma (Demo)"), start_time
 
-    async def book(_: Any, **details: Any) -> None:
+    async def book(_: Any, **details: Any) -> Any:
         state.saving.set()
         await state.may_save.wait()
         state.saved.append(details["start_time"])
+        return SimpleNamespace(patient_id=1)
 
     monkeypatch.setattr(service, "check_slot", check_slot)
     monkeypatch.setattr(service, "book_appointment", book)
@@ -232,7 +240,7 @@ QUESTION = "क्या मैं इसे"  # The end of the read-back
 
 
 async def test_greeting_then_answer(phone: Phone) -> None:
-    assert "AI assistant" in phone.speaker.started[0]
+    assert phone.speaker.started[0].startswith("नमस्ते! मैं clinic की AI assistant हूँ")
 
     assert await phone.ask("मुझे appointment चाहिए", say("किस doctor से?")) == "किस doctor से?"
 
@@ -334,6 +342,53 @@ async def test_interruption_during_a_save_still_tells_the_result(
     assert len(clinic.saved) == 1
     assert "बुक हो गई" in phone.speaker.started[-2]
     assert phone.speaker.started[-1] == "जी, बताइए"
+
+
+def booked_messages(phone: Phone) -> list[dict[str, Any]]:
+    return [m for m in phone.messages if m["type"] == "booked"]
+
+
+async def test_page_is_told_once_and_only_after_the_save(
+    phone: Phone, clinic: SimpleNamespace
+) -> None:
+    # Only saying that it is booked is not enough.
+    await phone.ask("बुक हो गई क्या?", say("जी, appointment बुक हो गई है।"))
+    await phone.ask(f"मैं पूजा, number {PHONE}", prepare())
+    clinic.may_save.clear()
+    await phone.says("हाँ", call(CONFIRM))
+    await phone.until(clinic.saving.is_set)
+    await asyncio.sleep(0.05)
+    assert booked_messages(phone) == []
+
+    clinic.may_save.set()
+    await phone.until(lambda: booked_messages(phone))
+    await phone.quiet()
+    await phone.ask("हाँ, confirm कर दीजिए")
+
+    [message] = booked_messages(phone)
+    assert message["doctor"] == "Dr. Asha Verma"
+    assert message["start_time"] == "2030-01-08T10:00:00+05:30"
+    assert set(message) == {"type", "id", "doctor", "start_time"}  # No name or phone number
+
+
+@pytest.mark.parametrize("problem", [SlotUnavailable(), OperationalError("x", {}, Exception())])
+async def test_page_is_not_told_when_the_save_fails(
+    phone: Phone, clinic: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, problem: Exception
+) -> None:
+    async def fail(*_: Any, **__: Any) -> None:
+        raise problem
+
+    async def nothing(*_: Any, **__: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(service, "book_appointment", fail)
+    monkeypatch.setattr(service, "get_appointment", nothing)
+    monkeypatch.setattr(service, "get_free_slots", nothing)
+    await phone.ask(f"मैं पूजा, number {PHONE}", prepare())
+    await phone.says("हाँ", call(CONFIRM), say("वह slot अभी चला गया।"))
+    await phone.quiet()
+
+    assert booked_messages(phone) == []
 
 
 async def test_interrupted_result_is_said_again(phone: Phone, clinic: SimpleNamespace) -> None:
@@ -598,5 +653,5 @@ async def test_nothing_private_is_logged(phone: Phone, caplog: pytest.LogCapture
     await phone.ask("हाँ", call(CONFIRM))
 
     assert "voice_turn number=1 kind=reply" in caplog.text
-    for private in ["पूजा", PHONE, "nine eight", "98765"]:
+    for private in ["पूजा", "Asha", PHONE, "nine eight", "98765"]:
         assert private not in caplog.text

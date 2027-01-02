@@ -22,12 +22,14 @@ class FakeLLM:
     def __init__(self, *steps: Step) -> None:
         self.steps = list(steps)
         self.requests: list[list[Message]] = []
+        self.tools: list[dict[str, Any]] = []
 
     def add(self, *steps: Step) -> None:
         self.steps.extend(steps)
 
     async def complete(self, messages: list[Message], tools: list[dict[str, Any]]) -> LLMReply:
         self.requests.append(deepcopy(messages))
+        self.tools = tools
         assert self.steps, "The fake LLM has no more steps"
         step = self.steps.pop(0)
         if isinstance(step, Exception):

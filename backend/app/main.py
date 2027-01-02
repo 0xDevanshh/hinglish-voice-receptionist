@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import add_dashboard_api
 from app.config import get_settings
 from app.database import close_engine
+from app.patients.api import router as patient_router
 from app.redaction import install as hide_secrets
 from app.voice.api import close_calls
 from app.voice.api import router as voice_router
@@ -33,6 +34,7 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
 )
 add_dashboard_api(app)
+app.include_router(patient_router)
 app.include_router(voice_router)
 
 

@@ -9,8 +9,8 @@ from app.agent.language import Language, plain_doctor_name
 
 _FIXED = {
     "greeting": {
-        Language.ENGLISH: "Hello! I am the clinic's AI assistant. How can I help you with an "
-        "appointment?",
+        Language.ENGLISH: "Hello! I am the clinic's AI assistant. How can I help you "
+        "with an appointment?",
         Language.HINDI: "नमस्ते! मैं clinic की AI assistant हूँ। Appointment के लिए मैं आपकी क्या मदद करूँ?",
     },
     "filler": {

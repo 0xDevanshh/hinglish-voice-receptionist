@@ -16,6 +16,7 @@ from app.agent.dates import find_dates, mentioned_dates
 from app.agent.language import (
     Language,
     accepts_date,
+    asks_for_pin,
     asks_to_confirm,
     claims_to_hold_slot,
     clean_for_speech,
@@ -28,6 +29,7 @@ from app.agent.language import (
     split_sentences,
 )
 from app.agent.numbers import write_spoken_digits
+from app.agent.pin import PLACEHOLDER, PinDesk, hide_pin, is_about_phone
 from app.agent.prompt import build_system_prompt
 from app.agent.safety import sounds_like_emergency
 from app.agent.tools import DATABASE_ERRORS, SessionFactory, Toolbox, ToolOutcome
@@ -61,6 +63,7 @@ class Receptionist:
         self._llm = llm
         self._clock = clock
         self._toolbox = Toolbox(open_session, clock, open_read_session)
+        self._pin_desk = PinDesk(open_session)
 
     async def warm_up(self) -> None:
         """Open the model and database connections before the patient says anything."""
@@ -76,16 +79,28 @@ class Receptionist:
         await self._toolbox.finish_saves()
 
     async def reply(self, conversation: Conversation, text: str) -> str:
-        """Answer one patient message in the text chat, where every reply is seen at once."""
+        """Answer one typed message, which the text evaluation uses. Every reply is seen at once."""
         reply = await self.respond(conversation, text)
         self.heard(conversation, reply)
         if reply.error:
             raise ReceptionistUnavailable(reply.error, reply.text)
         return reply.text
 
-    async def respond(self, conversation: Conversation, text: str) -> Reply:
-        """Work out the answer. Call `heard` once the patient has seen or heard it."""
-        text = write_spoken_digits(text)
+    async def respond(
+        self, conversation: Conversation, text: str, *, typed_pin: str | None = None
+    ) -> Reply:
+        """Work out the answer. Call `heard` once the patient has seen or heard it.
+
+        `typed_pin` comes from the keypad on the screen, and then there is no text.
+        """
+        if conversation.pin_step and typed_pin is None and is_about_phone(text):
+            conversation.pin_step = None  # They are correcting the number, which the model handles.
+        step = conversation.pin_step
+        spoken_text = text
+        # The only place where the patient's words enter the history that the model sees.
+        text = write_spoken_digits(hide_pin(text, expecting=step is not None))
+        if typed_pin is not None:
+            text = PLACEHOLDER
         conversation.patient_messages += 1
         conversation.language = detect_language(text, conversation.language)
         if conversation.spoken and conversation.language == Language.HINGLISH:
@@ -95,6 +110,12 @@ class Receptionist:
         if sounds_like_emergency(text):
             logger.info("agent outcome=emergency_advice")
             return Reply(say("emergency", conversation.language), must_hear=True)
+        if step:
+            reply = await self._pin_desk.take(conversation, step, spoken_text, typed_pin)
+            if reply:
+                return reply
+            if conversation.pin_step is None and step.booking:
+                return self._toolbox.read_back(conversation, step.booking).reply
         if self._repeats_confirmation(conversation, text):
             conversation.completed_at = conversation.patient_messages
             done = say(f"already_{conversation.last_completed}", conversation.language)
@@ -229,6 +250,11 @@ def _find_problem(text: str, conversation: Conversation) -> str | None:
         return (
             "Your draft promised something this clinic's system cannot do. It never sends an SMS, "
             "email, WhatsApp message, reminder or details, and never calls back. Leave that out."
+        )
+    if asks_for_pin(text) and conversation.pin_step is None:
+        return (
+            "Your draft asked for a PIN. Never do that yourself. The system asks for it when you "
+            "call prepare_booking or find_appointments with the caller's number."
         )
     if asks_to_confirm(text) and conversation.pending is None:
         return (

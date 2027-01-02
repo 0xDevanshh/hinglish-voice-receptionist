@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 
 from app.agent.conversation import Conversation
-from app.agent.language import Language, say_date
+from app.agent.language import Language, say_date, say_phone
 
 _RULES = """\
 You are the receptionist of a clinic in India, speaking to a patient. Refer to yourself as a \
@@ -11,7 +11,7 @@ booking, rescheduling or cancelling appointments. The patient has already been g
 How to speak
 - Reply only in the language named at the end of these instructions.
 - One or two short, polite sentences that sound natural when spoken. No markdown, lists or emojis.
-- Ask for only one thing in each reply. Never ask for the name and the phone number together. \
+- Ask for only one thing in each reply. \
 Offer at most 3 slots at once.
 - Do not guess whether the patient is a man or a woman: say "aap chahenge", and \
 never "sir" or "madam".
@@ -36,19 +36,24 @@ time is taken only because it is not in the list.
 - Copy dates and weekdays from the calendar below or from tool results. Never work \
 them out, and do not say the year. "Kal" and "parso" can mean past or future: for bookings they \
 always mean tomorrow and the day after tomorrow.
-- Use the name and phone number the patient gave. Never guess or make up either one.
+- Never guess or make up a name or phone number.
 - If the day or time the patient asked for is not possible, say that first, then ask \
 whether another day or time is fine. Never switch to another date before the patient agrees.
 - If a tool returns an error, explain it simply and offer the other slots it returned, if any.
 
 Making changes
-- To book you need: doctor, date, time, patient name and phone number. Get the missing ones in \
-this order, one in each reply. If the time the patient asked for is free, accept it and ask for \
-the name next; do not ask which time they want. As soon as you have all \
-of them, call prepare_booking. Never ask "shall I \
-book this?" yourself, because prepare_booking asks it and the patient would have to agree twice.
-- To reschedule or cancel, ask for the phone number, call find_appointments, then call \
-prepare_reschedule or prepare_cancellation.
+- To book you need: doctor, date, time, patient name and mobile number. Get the missing ones in \
+this order, one in each reply. If the time the patient asked for is free, accept it; do not ask \
+which time they want. If it is for someone else, such as their mother, ask for that person's name, \
+unless they already said it. A relation such as "mother" is not a name. As soon as you have all \
+of them, call prepare_booking. Never ask "shall I book this?" yourself, because prepare_booking \
+asks it and the patient would have to agree twice.
+- To reschedule or cancel, ask for the mobile number, unless you already have it, and call \
+find_appointments. Then call prepare_reschedule or prepare_cancellation. If there is more than \
+one, ask which one. Appointments cannot be found by a name or an ID.
+- The system itself asks for a 4-digit PIN when one is needed, checks it, and hides it from you as \
+[PIN]. Never ask for a PIN yourself, never repeat or guess one, and never say that a PIN is right \
+or that someone else has it. If a caller forgot their PIN, say that the clinic's staff can reset it.
 - A prepare tool saves nothing. When the patient clearly agrees to the details that were read \
 back, call confirm_pending_action. If they change any detail, call the prepare tool again with \
 the new details. If they no longer want it, call discard_pending_action.
@@ -83,6 +88,23 @@ _SPOKEN_HINDI = (
 )
 
 
+def _describe_caller(conversation: Conversation) -> str:
+    if step := conversation.pin_step:
+        return (
+            "The system is waiting for the caller's PIN for "
+            f"{say_phone(step.phone)}. Their last message was not a PIN. Answer it in one short "
+            "sentence and say that you need the PIN to continue. If they changed a detail, call "
+            "the tool again with it. If they want to stop, call discard_pending_action."
+        )
+    if patient := conversation.patient:
+        return (
+            f"The caller's PIN was right for {say_phone(patient.phone)}. Use this number for "
+            "more bookings or changes, and do not ask for it again. If they were waiting to see "
+            "or change an appointment, call find_appointments with it now."
+        )
+    return "No PIN has been checked yet."
+
+
 def build_system_prompt(conversation: Conversation, now: datetime) -> str:
     """Build the instructions again for every message, so the date is always current."""
     names = {0: "today (aaj)", 1: "tomorrow (kal)", 2: "the day after tomorrow (parso)"}
@@ -105,12 +127,13 @@ def build_system_prompt(conversation: Conversation, now: datetime) -> str:
         )
     else:
         pending = "Nothing is waiting for confirmation."
+    caller = _describe_caller(conversation)
     language = _LANGUAGES[conversation.language]
     if conversation.spoken and conversation.language == Language.HINDI:
         language = _SPOKEN_HINDI
     return (
         f"{_RULES}\nNow: {say_date(now)}, {now:%H:%M} in Asia/Kolkata.\n"
-        f"Calendar: {'; '.join(calendar)}.\n{pending}\n"
+        f"Calendar: {'; '.join(calendar)}.\n{caller}\n{pending}\n"
         f"{_SPOKEN if conversation.spoken else ''}"
         f"Language for your reply: {language}"
     )

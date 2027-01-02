@@ -8,11 +8,13 @@ from typing import Any
 
 import pytest
 
+from app.agent.conversation import Patient
 from app.booking import service
 from app.booking.errors import OutsideSchedule, SlotUnavailable
 from app.booking.service import CLINIC_TIMEZONE
 from app.models import Doctor
 
+PATIENT = Patient(phone="+919876543210", id=1)  # The PIN was right
 FULL_DAY = date(2030, 1, 11)
 
 
@@ -30,7 +32,8 @@ def patch_clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         id=uuid.uuid4(),
         doctor_id=1,
         doctor=doctor,
-        patient_name="Asha",
+        patient_name="Asha Rao",
+        patient_phone=PATIENT.phone,
         start_time=datetime(2030, 1, 8, 10, tzinfo=CLINIC_TIMEZONE),
     )
     state = SimpleNamespace(booked=[], moved=[])
@@ -56,14 +59,16 @@ def patch_clinic(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             raise SlotUnavailable
         return doctor, start
 
-    async def book(_: Any, **details: Any) -> None:
+    async def book(_: Any, **details: Any) -> Any:
         state.booked.append(details["start_time"])
+        return SimpleNamespace(patient_id=1)
 
     async def find(*_: Any, **__: Any) -> list[Any]:
         return [appointment]
 
-    async def move(_: Any, **details: Any) -> None:
+    async def move(_: Any, **details: Any) -> Any:
         state.moved.append(details["new_start_time"])
+        return SimpleNamespace(patient_id=1)
 
     for name, fake in {
         "list_doctors": list_doctors,

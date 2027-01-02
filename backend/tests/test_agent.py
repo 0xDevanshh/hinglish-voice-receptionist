@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
@@ -11,28 +12,32 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.conversation import Conversation
+from app.agent.conversation import Conversation, Patient
 from app.agent.receptionist import MAX_TOOL_CALLS, Receptionist, ReceptionistUnavailable
 from app.booking import service
 from app.booking.service import CLINIC_TIMEZONE
 from app.llm.base import LLMRateLimited, LLMReply, LLMTimeout, ToolCall
 from app.models import Appointment, AppointmentStatus, Doctor
 from app.staff import reports
+from tests.dashboard import add_patient
+from tests.fake_clinic import PATIENT
 from tests.fake_llm import FakeLLM, call, say
 
 pytestmark = pytest.mark.anyio
 
 NOW = datetime(2030, 1, 7, 8, 0, tzinfo=CLINIC_TIMEZONE)  # A Monday
 PHONE = "9876543210"
-DETAILS = f"Mera naam Asha hai, number {PHONE}"
+DETAILS = "Kal 10 baje appointment chahiye"
 
 
 class Chat:
     """One patient talking to the agent."""
 
-    def __init__(self, open_session: Callable[[], AsyncSession]) -> None:
+    def __init__(
+        self, open_session: Callable[[], AsyncSession], patient: Patient = PATIENT
+    ) -> None:
         self.llm = FakeLLM()
-        self.conversation = Conversation()
+        self.conversation = Conversation(patient)
         self._agent = Receptionist(self.llm, open_session, clock=lambda: NOW)
 
     async def send(self, text: str, *steps: object) -> str:
@@ -52,8 +57,8 @@ def offline_chat() -> Chat:
 
 
 @pytest.fixture
-def chat(sessions: async_sessionmaker[AsyncSession]) -> Chat:
-    return Chat(sessions)
+async def chat(sessions: async_sessionmaker[AsyncSession]) -> Chat:
+    return Chat(sessions, replace(PATIENT, id=await add_patient(sessions)))
 
 
 def prepare(doctor: Doctor, time: str = "10:00", **changes: object) -> LLMReply:
@@ -78,14 +83,19 @@ async def booked_times(sessions: async_sessionmaker[AsyncSession]) -> list[str]:
 
 
 async def book_directly(
-    sessions: async_sessionmaker[AsyncSession], doctor: Doctor, hour: int, phone: str = PHONE
+    sessions: async_sessionmaker[AsyncSession],
+    doctor: Doctor,
+    hour: int,
+    patient_id: int | None = None,
+    name: str = "Asha",
 ) -> None:
     async with sessions() as session:
         await service.book_appointment(
             session,
             doctor_id=doctor.id,
-            patient_name="Asha",
-            patient_phone=phone,
+            patient_name=name,
+            patient_phone=PHONE,
+            patient=patient_id,
             start_time=datetime(2030, 1, 8, hour, tzinfo=CLINIC_TIMEZONE),
             now=NOW,
         )
@@ -131,8 +141,8 @@ async def test_bad_tool_calls_become_results(
 
 async def test_made_up_phone_number_is_rejected(offline_chat: Chat) -> None:
     await offline_chat.send(
-        "Meri appointment kab hai?",
-        call("find_appointments", patient_phone="9999999999"),
+        "Kal 10 baje, doosre number par",
+        prepare(Doctor(id=1), patient_phone="9999999999"),
         say("Number bataiye"),
     )
 
@@ -351,7 +361,7 @@ async def test_slot_taken_before_confirmation(
     chat: Chat, sessions: async_sessionmaker[AsyncSession], doctor: Doctor
 ) -> None:
     await chat.send(DETAILS, prepare(doctor))
-    await book_directly(sessions, doctor, 10, phone="9876543211")
+    await book_directly(sessions, doctor, 10)
 
     await chat.send("Haan", call("confirm_pending_action"), say("10:30 chalega?"))
 
@@ -366,14 +376,14 @@ async def test_slot_taken_before_confirmation(
 async def test_reschedule_then_cancel(
     chat: Chat, sessions: async_sessionmaker[AsyncSession], doctor: Doctor
 ) -> None:
-    await book_directly(sessions, doctor, 10)
+    await book_directly(sessions, doctor, 10, chat.conversation.patient.id)
     find = call("find_appointments", patient_phone=PHONE)
     move = {"appointment_number": 1, "new_date": "2030-01-09", "new_time": "14:00"}
 
-    await chat.send("Badalna hai", call("prepare_reschedule", **move), say("Number bataiye"))
+    await chat.send("Badalna hai", call("prepare_reschedule", **move), say("Ek second"))
     assert chat.llm.last_result()["error"] == "unknown_appointment_number"
 
-    read_back = await chat.send(PHONE, find, call("prepare_reschedule", **move))
+    read_back = await chat.send("Parso 2 baje", find, call("prepare_reschedule", **move))
     assert "Wednesday, 9 January 2030 ko dopahar 2 baje" in read_back
     assert await booked_times(sessions) == ["08 10:00"]
     await chat.send("Haan", call("confirm_pending_action"))
@@ -403,6 +413,36 @@ async def test_source_and_history_are_saved(
         [event] = (await reports.list_events(session)).items
     assert appointment.source == source
     assert (event.actor, event.action, event.staff_user_id) == (source, "booked", None)
+
+
+# Whose appointment it is
+
+
+async def test_model_is_told_about_the_pin_but_not_to_ask_for_it(offline_chat: Chat) -> None:
+    offline_chat.conversation.patient = None
+    await offline_chat.send("Hello", say("Apna PIN bataiye."), say("Ji, boliye"))
+
+    first, second = (request[0]["content"] for request in offline_chat.llm.requests)
+    assert "No PIN has been checked yet" in first
+    assert "Your draft asked for a PIN" in second
+    tools = {tool["function"]["name"]: tool["function"] for tool in offline_chat.llm.tools}
+    assert not any("pin" in t["parameters"].get("properties", {}) for t in tools.values())
+    assert tools["find_appointments"]["parameters"]["required"] == ["patient_phone"]
+
+
+@pytest.mark.db
+async def test_booking_for_a_family_member(
+    chat: Chat, sessions: async_sessionmaker[AsyncSession], doctor: Doctor
+) -> None:
+    read_back = await chat.send(
+        "Meri maa Sunita Rao ke liye, kal 10 baje", prepare(doctor, patient_name="Sunita Rao")
+    )
+    assert "Sunita Rao ke liye" in read_back and "98765 43210" in read_back
+    await chat.send("Haan", call("confirm_pending_action"))
+
+    async with sessions() as session:
+        [saved] = await session.scalars(select(Appointment))
+    assert (saved.patient_name, saved.patient_id) == ("Sunita Rao", chat.conversation.patient.id)
 
 
 # A save whose result we could not see
@@ -484,9 +524,13 @@ async def test_unknown_result_is_settled_before_anything_else(
 async def test_two_patients_confirming_the_same_slot(
     sessions: async_sessionmaker[AsyncSession], doctor: Doctor
 ) -> None:
-    chats = [Chat(sessions), Chat(sessions)]
+    chats = [
+        Chat(sessions, Patient(phone, id=await add_patient(sessions, phone)))
+        for phone in (f"+91{PHONE}", "+919000000002")
+    ]
     for chat in chats:
-        await chat.send(DETAILS, prepare(doctor))
+        phone = chat.conversation.patient.phone
+        await chat.send(DETAILS, prepare(doctor, patient_phone=phone))
 
     for chat in chats:
         # Only the patient who loses the slot needs another reply from the model.

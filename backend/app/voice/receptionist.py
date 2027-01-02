@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from app.agent import pin
 from app.agent.conversation import Conversation, Reply
 from app.agent.language import Language
 from app.agent.receptionist import Receptionist
@@ -57,7 +58,8 @@ class VoiceTimings:
     # Counted from when speech detection noticed the end, about half a second after the patient
     # really stopped. So they hear "ek second" after about 1.5 to 2 seconds.
     filler_after: float = 1.0
-    phone_pause: float = 4.5  # Extra wait while a phone number is incomplete
+    phone_pause: float = 4.5  # Extra wait while a phone number or PIN is incomplete
+    late_pin_words: float = 3  # Digits heard this soon after a PIN was accepted are leftovers
     unfinished_pause: float = 1.2  # Extra wait after words like "aur"
     transcript_wait: float = 1.5  # For the final words after speech stops
     # Background noise can hide the end of a sentence. Answer once the words stop changing.
@@ -82,11 +84,12 @@ class Turn:
     """One thing the patient said, and when."""
 
     number: int
-    text: str
+    text: str = field(repr=False)  # May contain a PIN, so it is hidden before it is shown
     started_at: float
     stopped_at: float
     final_at: float
     taken_at: float
+    typed_pin: str | None = field(default=None, repr=False)  # From the keypad on the screen
 
 
 @dataclass
@@ -115,9 +118,10 @@ class VoiceReceptionist(FrameProcessor):
         on_end: Callable[[str], Awaitable[None]],
         timings: VoiceTimings | None = None,
         notify: Notify | None = None,
+        caller_ip: str = "unknown",
     ) -> None:
         super().__init__()
-        self.conversation = Conversation(language=Language.HINDI, spoken=True)
+        self.conversation = Conversation(language=Language.HINDI, spoken=True, caller_ip=caller_ip)
         self.spoken_characters = 0  # For working out the cost
         self._receptionist = receptionist
         self._timings = timings or VoiceTimings()
@@ -133,6 +137,8 @@ class VoiceReceptionist(FrameProcessor):
         self._started_at: float | None = None
         self._stopped_at = self._final_at = 0.0
         self._number = PhoneNumberCollector()
+        self._pin_closed_at = -1000.0
+        self._shown_pin: dict[str, Any] = {"open": False, "digits": "", "check": False}
         self._words_count = 0  # Goes up whenever the patient says something
         self._turn_timer: asyncio.Task[None] | None = None
         self._turns: asyncio.Queue[Turn] = asyncio.Queue()
@@ -144,7 +150,7 @@ class VoiceReceptionist(FrameProcessor):
         self._next_id = 1
         self._last_heard: Speech | None = None
         self._last_heard_at = 0.0
-        self._last_question = ""  # The last sentence we said, even if it was interrupted
+        self._last_question = ""  # The last thing we asked, even if it was interrupted
         self._interrupted: Speech | None = None
         self._must_repeat: Reply | None = None
         self._failures = 0
@@ -279,13 +285,17 @@ class VoiceReceptionist(FrameProcessor):
                 wait = max(self._timings.unchanged_words, self._pause_needed())
                 self._end_turn_after(wait, use_partial=True)
             await self._show_state("listening")
-            await self._notify({"type": "patient", "final": False, "text": self._so_far(text)})
+            await self._notify(
+                {"type": "patient", "final": False, "text": self._for_screen(self._so_far(text))}
+            )
             return
         self._words.append(text)
         self._partial = ""
         self._segment_has_final = True
         self._final_at = now
-        await self._notify({"type": "patient", "final": False, "text": self._so_far()})
+        await self._notify(
+            {"type": "patient", "final": False, "text": self._for_screen(self._so_far())}
+        )
         if self._speaking:
             self._end_turn_after(max(self._timings.unchanged_words, self._pause_needed()))
         else:
@@ -304,9 +314,23 @@ class VoiceReceptionist(FrameProcessor):
     def _so_far(self, extra: str = "") -> str:
         return " ".join([*self._words, extra]).strip()
 
+    def _for_screen(self, text: str) -> str:
+        """The transcript never shows a PIN. What we heard appears only next to the keypad."""
+        step = self.conversation.pin_step
+        if step is None and asks_for_phone(self._last_question):
+            return text  # Part of a phone number
+        expecting = step is not None or self._pin_just_closed()
+        return pin.hide_pin(text, expecting=expecting and not pin.is_about_phone(text))
+
+    def _pin_just_closed(self) -> bool:
+        return time.monotonic() - self._pin_closed_at < self._timings.late_pin_words
+
     def _pause_needed(self) -> float:
         """Wait longer when the patient has probably not finished, as in "98765 ... 43210"."""
         text = self._so_far(self._partial)
+        step = self.conversation.pin_step
+        if step and not pin.is_about_phone(text):
+            return self._timings.phone_pause if pin.needs_more_time(step, text) else 0
         if self._number.needs_more_time(text, asked=asks_for_phone(self._last_question)):
             return self._timings.phone_pause
         if _UNFINISHED.search(text):
@@ -334,6 +358,8 @@ class VoiceReceptionist(FrameProcessor):
         text, interrupted = self._so_far(), self._interrupted
         started_at, self._started_at = self._started_at, None
         self._words, self._interrupted = [], None
+        if self._pin_just_closed() and pin.hide_pin(text, expecting=True) == pin.PLACEHOLDER:
+            text = ""  # Said while typing the PIN. Never take it for a phone number.
         if not text:
             # We stopped for a sound that had no words in the end, so carry on.
             if interrupted and interrupted.reply and not self._speeches and not self._busy:
@@ -350,10 +376,33 @@ class VoiceReceptionist(FrameProcessor):
             self._final_at,
             now,
         )
-        if await self._ask_about_number(turn):
-            return
+        step = self.conversation.pin_step
+        if step is None or pin.is_about_phone(text):
+            if await self._ask_about_number(turn):
+                return
         self._turns.put_nowait(turn)
-        await self._notify({"type": "patient", "final": True, "text": turn.text})
+        await self._notify({"type": "patient", "final": True, "text": self._for_screen(turn.text)})
+
+    async def pin_typed(self, digits: str) -> None:
+        """The patient used the keypad. This counts as a complete answer, like a spoken one."""
+        if self.conversation.pin_step is None or self._ending:
+            return
+        now = time.monotonic()
+        self._cancel_turn_timer()
+        self._words, self._partial, self._interrupted = [], "", None
+        self._started_at = None
+        self._words_count += 1
+        self.patient_is_typing()
+        if self._speeches:
+            await self._stop_speaking()
+            self._interrupted = None
+        self._turn_number += 1
+        self._turns.put_nowait(Turn(self._turn_number, "", now, now, now, now, typed_pin=digits))
+        await self._notify({"type": "patient", "final": True, "text": pin.PLACEHOLDER})
+
+    def patient_is_typing(self) -> None:
+        """Typing is silent, but the patient is still there."""
+        self._active_at, self._warned = time.monotonic(), False
 
     async def _ask_about_number(self, turn: Turn) -> bool:
         """If the phone number is not complete, say so. Otherwise put the parts together."""
@@ -401,6 +450,8 @@ class VoiceReceptionist(FrameProcessor):
         while self._speeches:
             await self._speeches[-1].done.wait()
         await self._show_state("thinking")
+        if turn.typed_pin is not None and self.conversation.pin_step is None:
+            return  # Pressed twice: the first one was already accepted.
         heard = self._last_heard
         if heard and turn.started_at < self._last_heard_at + self._timings.playback_delay:
             # This answer began before the patient had heard the whole question.
@@ -411,9 +462,13 @@ class VoiceReceptionist(FrameProcessor):
         words_before = self._words_count
         filler = asyncio.create_task(self._fill_silence(turn, words_before))
         try:
-            reply = await self._receptionist.respond(self.conversation, turn.text)
+            reply = await self._receptionist.respond(
+                self.conversation, turn.text, typed_pin=turn.typed_pin
+            )
         finally:
             filler.cancel()
+            await self._announce_bookings()
+            await self._show_pin()
 
         if self._ending and not reply.must_hear:
             return
@@ -455,7 +510,8 @@ class VoiceReceptionist(FrameProcessor):
     async def _start_speech(self, speech: Speech) -> Speech:
         speech.asked_at = time.monotonic()
         if speech.reply:
-            self._last_question = speech.text
+            # A read-back contains the phone number, but does not ask for one.
+            self._last_question = "" if speech.reply.asks_about else speech.text
         self.spoken_characters += len(speech.speech)
         self._speeches.append(speech)
         await self.push_frame(TTSSpeakFrame(speech.speech, append_to_context=False))
@@ -513,6 +569,34 @@ class VoiceReceptionist(FrameProcessor):
         await self.broadcast_interruption()
 
     # Telling the browser
+
+    async def _announce_bookings(self) -> None:
+        """Tell the page about bookings that are really saved, once each."""
+        saved = self.conversation.new_bookings
+        while saved:
+            booking = saved.pop(0)
+            await self._notify(
+                {
+                    "type": "booked",
+                    "id": str(booking.id),
+                    "doctor": booking.doctor_name,
+                    "start_time": booking.start_time.isoformat(),
+                }
+            )
+
+    async def _show_pin(self) -> None:
+        """Open or close the keypad, and show the digits we heard so the patient can check them."""
+        step = self.conversation.pin_step
+        shown = {
+            "open": step is not None,
+            "digits": step.digits if step else "",
+            "check": step is not None and step.checking,
+        }
+        if self._shown_pin["open"] and step is None:
+            self._pin_closed_at = time.monotonic()
+        if shown != self._shown_pin:
+            self._shown_pin = shown
+            await self._notify({"type": "pin", **shown})
 
     async def _show_state(self, state: str | None = None) -> None:
         if state is None:

@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
@@ -20,9 +21,10 @@ from app.booking.errors import (
     PastTime,
     SlotUnavailable,
 )
-from app.booking.service import CLINIC_TIMEZONE
+from app.booking.service import CLINIC_TIMEZONE, StaffAccess
 from app.models import Appointment, AppointmentStatus, Doctor, DoctorSchedule
 from app.seed import DOCTORS, seed_doctors
+from tests.dashboard import add_patient
 
 pytestmark = [pytest.mark.db, pytest.mark.anyio]
 
@@ -43,6 +45,7 @@ async def book(
     *,
     phone: str = PHONE,
     name: str = "Test Patient",
+    account: int | None = None,
     now: datetime = NOW,
 ) -> Appointment:
     return await service.book_appointment(
@@ -51,8 +54,19 @@ async def book(
         patient_name=name,
         patient_phone=phone,
         start_time=start_time,
+        patient=account,
         now=now,
     )
+
+
+@pytest.fixture
+async def account(sessions: async_sessionmaker[AsyncSession]) -> int:
+    return await add_patient(sessions, PHONE)
+
+
+@pytest.fixture
+async def other_account(sessions: async_sessionmaker[AsyncSession]) -> int:
+    return await add_patient(sessions, OTHER_PHONE)
 
 
 async def set_inactive(session: AsyncSession, doctor: Doctor) -> None:
@@ -110,13 +124,13 @@ async def test_free_slots_need_an_active_doctor(session: AsyncSession, doctor: D
 # Booking
 
 
-async def test_booking_is_saved(session: AsyncSession, doctor: Doctor) -> None:
-    appointment = await book(session, doctor, at(10), phone="98765 43210")
+async def test_booking_is_saved(session: AsyncSession, doctor: Doctor, account: int) -> None:
+    appointment = await book(session, doctor, at(10), phone="98765 43210", account=account)
 
     assert appointment.status == AppointmentStatus.BOOKED
     assert appointment.patient_phone == PHONE
     assert appointment.created_at is not None
-    found = await service.find_upcoming_appointments(session, "09876543210", now=NOW)
+    found = await service.find_upcoming_appointments(session, account, now=NOW)
     assert [a.id for a in found] == [appointment.id]
     assert found[0].start_time == at(10)
 
@@ -140,8 +154,10 @@ INVALID_TIMES = {
 }
 
 
-async def test_invalid_times_are_rejected(session: AsyncSession, doctor: Doctor) -> None:
-    original_id = (await book(session, doctor, at(11))).id
+async def test_invalid_times_are_rejected(
+    session: AsyncSession, doctor: Doctor, account: int
+) -> None:
+    original_id = (await book(session, doctor, at(11), account=account)).id
 
     for case, (start_time, expected_error) in INVALID_TIMES.items():
         with pytest.raises(BookingError) as booking:
@@ -150,13 +166,13 @@ async def test_invalid_times_are_rejected(session: AsyncSession, doctor: Doctor)
             await service.reschedule_appointment(
                 session,
                 appointment_id=original_id,
-                patient_phone=PHONE,
+                owner=StaffAccess.ALL,
                 new_start_time=start_time,
                 now=NOW,
             )
         assert (booking.type, rescheduling.type) == (expected_error, expected_error), case
 
-    [kept] = await service.find_upcoming_appointments(session, PHONE, now=NOW)
+    [kept] = await service.find_upcoming_appointments(session, account, now=NOW)
     assert (kept.id, kept.start_time) == (original_id, at(11))
 
 
@@ -189,51 +205,58 @@ async def test_taken_slot_is_rejected(session: AsyncSession, doctor: Doctor) -> 
 # Cancelling
 
 
-async def test_cancelled_slot_can_be_booked_again(session: AsyncSession, doctor: Doctor) -> None:
-    first = await book(session, doctor, at(10))
+async def test_cancelled_slot_can_be_booked_again(
+    session: AsyncSession, doctor: Doctor, account: int
+) -> None:
+    first = await book(session, doctor, at(10), account=account)
 
     cancelled = await service.cancel_appointment(
-        session, appointment_id=first.id, patient_phone=PHONE, now=NOW
+        session, appointment_id=first.id, owner=StaffAccess.ALL, now=NOW
     )
 
     assert cancelled.status == AppointmentStatus.CANCELLED
     assert cancelled.updated_at > cancelled.created_at
-    assert await service.find_upcoming_appointments(session, PHONE, now=NOW) == []
+    assert await service.find_upcoming_appointments(session, account, now=NOW) == []
     assert at(10) in await service.get_free_slots(session, doctor.id, TODAY, now=NOW)
     second = await book(session, doctor, at(10), phone=OTHER_PHONE)
     assert second.id != first.id
 
 
-async def test_changes_need_the_right_phone_and_an_active_booking(
-    session: AsyncSession, doctor: Doctor
+async def test_changes_need_the_right_account_and_an_active_booking(
+    session: AsyncSession, doctor: Doctor, account: int, other_account: int
 ) -> None:
-    appointment_id = (await book(session, doctor, at(10))).id
+    owned_id = (await book(session, doctor, at(10), account=account)).id
+    unowned_id = (await book(session, doctor, at(11))).id
 
-    async def cancel(phone: str, now: datetime) -> None:
+    async def cancel(appointment_id: uuid.UUID, owner: int, now: datetime = NOW) -> None:
         await service.cancel_appointment(
-            session, appointment_id=appointment_id, patient_phone=phone, now=now
+            session, appointment_id=appointment_id, owner=owner, now=now
         )
 
-    async def reschedule(phone: str, now: datetime) -> None:
+    async def reschedule(appointment_id: uuid.UUID, owner: int, now: datetime = NOW) -> None:
         await service.reschedule_appointment(
-            session,
-            appointment_id=appointment_id,
-            patient_phone=phone,
-            new_start_time=at(14),
-            now=now,
+            session, appointment_id=appointment_id, owner=owner, new_start_time=at(14), now=now
         )
 
+    assert await service.find_upcoming_appointments(session, other_account, now=NOW) == []
+    assert await service.get_appointment(session, owned_id, OTHER_PHONE) is None
+    assert (await service.get_appointment(session, owned_id, PHONE)).id == owned_id
+    with pytest.raises(TypeError):  # Not "every booking without an account"
+        await service.find_upcoming_appointments(session, None, now=NOW)
     for change in (cancel, reschedule):
-        with pytest.raises(AppointmentNotFound):
-            await change(OTHER_PHONE, NOW)
+        for wrong_id, owner in [(owned_id, other_account), (unowned_id, account)]:
+            with pytest.raises(AppointmentNotFound):
+                await change(wrong_id, owner)
+        with pytest.raises(TypeError):
+            await change(unowned_id, None)
         with pytest.raises(AppointmentNotActive):
-            await change(PHONE, at(10))
+            await change(owned_id, account, at(10))
 
-    await cancel(PHONE, NOW)
+    await cancel(owned_id, account)
 
     for change in (cancel, reschedule):
         with pytest.raises(AppointmentNotActive):
-            await change(PHONE, NOW)
+            await change(owned_id, account)
 
 
 # Rescheduling
@@ -245,7 +268,7 @@ async def test_reschedule_moves_the_booking(session: AsyncSession, doctor: Docto
     moved = await service.reschedule_appointment(
         session,
         appointment_id=appointment.id,
-        patient_phone=PHONE,
+        owner=StaffAccess.ALL,
         new_start_time=at(14),
         now=NOW,
     )
@@ -257,22 +280,25 @@ async def test_reschedule_moves_the_booking(session: AsyncSession, doctor: Docto
 
 
 async def test_failed_reschedule_keeps_the_original_booking(
-    sessions: async_sessionmaker[AsyncSession], session: AsyncSession, doctor: Doctor
+    sessions: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
+    doctor: Doctor,
+    account: int,
 ) -> None:
-    original_id = (await book(session, doctor, at(10))).id
+    original_id = (await book(session, doctor, at(10), account=account)).id
     await book(session, doctor, at(11), phone=OTHER_PHONE)
 
     with pytest.raises(SlotUnavailable):
         await service.reschedule_appointment(
             session,
             appointment_id=original_id,
-            patient_phone=PHONE,
+            owner=StaffAccess.ALL,
             new_start_time=at(11),
             now=NOW,
         )
 
     async with sessions() as fresh_session:
-        [kept] = await service.find_upcoming_appointments(fresh_session, PHONE, now=NOW)
+        [kept] = await service.find_upcoming_appointments(fresh_session, account, now=NOW)
     assert (kept.id, kept.start_time) == (original_id, at(10))
 
 
@@ -284,7 +310,7 @@ async def test_reschedule_needs_an_active_doctor(session: AsyncSession, doctor: 
         await service.reschedule_appointment(
             session,
             appointment_id=appointment.id,
-            patient_phone=PHONE,
+            owner=StaffAccess.ALL,
             new_start_time=at(14),
             now=NOW,
         )

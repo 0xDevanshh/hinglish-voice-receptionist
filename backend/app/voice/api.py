@@ -4,7 +4,7 @@ import logging
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -12,6 +12,9 @@ from app.agent.receptionist import Receptionist
 from app.config import get_settings
 from app.database import open_read_session, open_session
 from app.llm.sarvam import SarvamLLM
+from app.patients import pins
+from app.patients.access import client_ip
+from app.staff.access import check_same_site
 from app.voice.call import CallManager, TooManyCalls, make_sarvam_services
 
 logger = logging.getLogger(__name__)
@@ -58,12 +61,26 @@ class CallOut(BaseModel):
     sdp: str
 
 
-@router.post("/voice/calls", response_model=CallOut)
-async def start_call(body: CallIn, calls: Annotated[CallManager, Depends(get_call_manager)]):
-    if not get_settings().sarvam_api_key.get_secret_value():
+@router.post("/voice/calls", response_model=CallOut, dependencies=[Depends(check_same_site)])
+async def start_call(
+    body: CallIn,
+    request: Request,
+    calls: Annotated[CallManager, Depends(get_call_manager)],
+):
+    """Open to everyone. The PIN is checked during the call, before anything is shown or saved."""
+    missing = [
+        name
+        for name, is_set in {
+            "SARVAM_API_KEY": bool(get_settings().sarvam_api_key.get_secret_value()),
+            "PIN_SECRET": pins.is_configured(),
+        }.items()
+        if not is_set
+    ]
+    if missing:
+        logger.error("voice_call outcome=not_configured missing=%s", ",".join(missing))
         return _error(503, "voice_not_configured", "Voice calls are not available right now.")
     try:
-        return CallOut(sdp=await calls.start(body.sdp))
+        return CallOut(sdp=await calls.start(body.sdp, client_ip(request)))
     except TooManyCalls:
         return _error(503, "too_many_calls", "All lines are busy. Please try again in a minute.")
     except Exception as error:

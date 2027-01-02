@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Annotated, Any
 
@@ -21,8 +21,11 @@ from app.agent.conversation import (
     ActionKind,
     Conversation,
     FoundAppointment,
+    Patient,
     PendingAction,
+    PinStep,
     Reply,
+    SavedBooking,
 )
 from app.agent.language import (
     Language,
@@ -37,10 +40,12 @@ from app.agent.language import (
 from app.booking import service
 from app.booking.errors import (
     AppointmentNotActive,
+    AppointmentNotFound,
     BookingError,
     InvalidPhoneNumber,
     OutsideSchedule,
     PastTime,
+    PatientAlreadyExists,
     SlotUnavailable,
 )
 from app.booking.service import CLINIC_TIMEZONE
@@ -77,8 +82,10 @@ ClockTime = Annotated[
 ]
 DoctorId = Annotated[int, Field(ge=1, le=2_147_483_647, description="ID from list_doctors")]
 DateArg = Annotated[date, Field(description="YYYY-MM-DD")]
-Phone = Annotated[str, Field(max_length=30, description="The phone number the patient gave")]
 AppointmentNumber = Annotated[int, Field(description="Number from find_appointments")]
+
+
+PhoneArg = Annotated[str, Field(max_length=30, description="As the caller said it")]
 
 
 class NoArgs(BaseModel):
@@ -95,16 +102,16 @@ class FreeSlotsArgs(NoArgs):
     before: ClockTime | None = Field(None, description="Only slots before this HH:MM")
 
 
-class FindAppointmentsArgs(NoArgs):
-    patient_phone: Phone
-
-
 class PrepareBookingArgs(NoArgs):
     doctor_id: DoctorId
     date: DateArg
     time: ClockTime
-    patient_name: str = Field(max_length=200, description="The name the patient gave")
-    patient_phone: Phone
+    patient_name: str = Field(max_length=200, description="As the caller said it")
+    patient_phone: PhoneArg
+
+
+class FindAppointmentsArgs(NoArgs):
+    patient_phone: PhoneArg
 
 
 class PrepareRescheduleArgs(NoArgs):
@@ -146,12 +153,14 @@ class Toolbox:
             ),
             "find_appointments": (
                 FindAppointmentsArgs,
-                "Find a patient's upcoming appointments by phone number.",
+                "List the upcoming appointments for the caller's mobile number. The system asks "
+                "the caller for their PIN first, if it has not yet.",
                 self._find_appointments,
             ),
             "prepare_booking": (
                 PrepareBookingArgs,
                 "Check a new booking and read its details back to the patient. Saves nothing. "
+                "The system asks the caller for their PIN first, if it has not yet. "
                 "Call again with new details if the patient changes anything.",
                 self._prepare_booking,
             ),
@@ -298,8 +307,8 @@ class Toolbox:
             result["wanted_time_is_free"] = wanted in slots
             if wanted in slots:
                 result["next_step"] = (
-                    "If the patient wants this time: with their name and phone number, call "
-                    "prepare_booking now, without asking first. Otherwise ask for what is missing."
+                    "If the patient wants this time, call prepare_booking now, without asking "
+                    "first, if you have their name and number. Otherwise ask for what is missing."
                 )
             matching.sort(key=lambda slot: abs(slot - wanted))
         result["some_free_slots"] = [f"{slot:%H:%M}" for slot in sorted(matching[:MAX_SLOTS])]
@@ -320,15 +329,24 @@ class Toolbox:
     async def _find_appointments(
         self, conversation: Conversation, args: FindAppointmentsArgs
     ) -> ToolOutcome:
+        if blocked := await self._settle_unknown_result(conversation):
+            return blocked
         phone = _check_phone(conversation, args.patient_phone)
-        appointments = await self._look_up(
-            lambda session: service.find_upcoming_appointments(session, phone, now=self._clock())
-        )
+        patient = _verified(conversation, phone)
+        if patient is None:
+            return self._ask_for_pin(conversation, PinStep(phone))
+        appointments: list[Appointment] = []
+        if patient.id is not None:  # Someone new has no bookings yet
+            appointments = await self._look_up(
+                lambda session: service.find_upcoming_appointments(
+                    session, patient.id, now=self._clock()
+                )
+            )
         # Changes can only be made to appointments found here, so the model cannot make up an ID.
         conversation.found = {
             number: FoundAppointment(
                 id=appointment.id,
-                phone=phone,
+                phone=patient.phone,
                 doctor_id=appointment.doctor_id,
                 doctor_name=plain_doctor_name(appointment.doctor.name),
                 patient_name=appointment.patient_name,
@@ -336,8 +354,15 @@ class Toolbox:
             )
             for number, appointment in enumerate(appointments[:MAX_APPOINTMENTS], start=1)
         }
+        result: Result = {}
+        if not conversation.found:
+            result["note"] = (
+                "There are no upcoming appointments with this number and PIN. Only the clinic's "
+                "staff can see or change one that was made without a PIN."
+            )
         return ToolOutcome(
-            {
+            result
+            | {
                 "appointments": [
                     {
                         "appointment_number": number,
@@ -372,17 +397,30 @@ class Toolbox:
             return await self._explain_slot_error(conversation, error, args.doctor_id, start_time)
         if question := await self._ask_about_other_date(conversation, doctor, start_time):
             return question
-        return self._read_back(
-            conversation,
-            PendingAction(
-                kind=ActionKind.BOOK,
-                appointment_id=uuid.uuid4(),
-                doctor_id=doctor.id,
-                doctor_name=plain_doctor_name(doctor.name),
-                patient_name=name,
-                phone=phone,
-                start_time=start_time,
-            ),
+        booking = PendingAction(
+            kind=ActionKind.BOOK,
+            appointment_id=uuid.uuid4(),
+            doctor_id=doctor.id,
+            doctor_name=plain_doctor_name(doctor.name),
+            patient_name=name,
+            phone=phone,
+            start_time=start_time,
+        )
+        if _verified(conversation, phone) is None:
+            return self._ask_for_pin(conversation, PinStep(phone, booking))
+        return self.read_back(conversation, booking)
+
+    def _ask_for_pin(
+        self, conversation: Conversation, step: PinStep, sentence: str | None = None
+    ) -> ToolOutcome:
+        """From here on, `PinDesk` listens until the PIN is right. Other numbers are forgotten."""
+        conversation.patient = conversation.pending = None
+        conversation.found = {}
+        conversation.pin_step = step
+        sentence = sentence or ("ask_pin_book" if step.booking else "ask_pin_find")
+        return ToolOutcome(
+            {"status": "system_asked_for_pin", "saved": False},
+            Reply(say(sentence, conversation.language)),
         )
 
     async def _prepare_reschedule(
@@ -390,7 +428,7 @@ class Toolbox:
     ) -> ToolOutcome:
         if blocked := await self._settle_unknown_result(conversation):
             return blocked
-        found = conversation.found.get(args.appointment_number)
+        found = _found(conversation, args.appointment_number)
         if found is None:
             return _unknown_appointment_number()
         start_time = _clinic_time(args.new_date, args.new_time)
@@ -407,7 +445,7 @@ class Toolbox:
             return await self._explain_slot_error(conversation, error, found.doctor_id, start_time)
         if question := await self._ask_about_other_date(conversation, doctor, start_time):
             return question
-        return self._read_back(
+        return self.read_back(
             conversation, _change(ActionKind.RESCHEDULE, found, start_time=start_time)
         )
 
@@ -416,10 +454,10 @@ class Toolbox:
     ) -> ToolOutcome:
         if blocked := await self._settle_unknown_result(conversation):
             return blocked
-        found = conversation.found.get(args.appointment_number)
+        found = _found(conversation, args.appointment_number)
         if found is None:
             return _unknown_appointment_number()
-        return self._read_back(
+        return self.read_back(
             conversation, _change(ActionKind.CANCEL, found, start_time=found.start_time)
         )
 
@@ -462,7 +500,7 @@ class Toolbox:
             return "different"
         return "different" if slots else "full"
 
-    def _read_back(self, conversation: Conversation, pending: PendingAction) -> ToolOutcome:
+    def read_back(self, conversation: Conversation, pending: PendingAction) -> ToolOutcome:
         """Replace the pending action, and read exactly what will be saved to the patient."""
         pending.prepared_at = conversation.patient_messages
         pending.read_back_at = None
@@ -498,7 +536,7 @@ class Toolbox:
             )
         if heard_at is None:
             # The patient interrupted the details, so their "haan" cannot count as agreement.
-            return self._read_back(conversation, pending)
+            return self.read_back(conversation, pending)
         if refuses(conversation.last_patient_message):
             return ToolOutcome(
                 {
@@ -515,7 +553,7 @@ class Toolbox:
 
     async def _carry_out(self, conversation: Conversation, pending: PendingAction) -> ToolOutcome:
         if pending.result_unknown:
-            saved = await self._was_saved(pending)
+            saved = await self._was_saved(conversation, pending)
             if saved is None:
                 return self._report_problem(conversation, pending, "result_unknown")
             if saved:
@@ -523,15 +561,21 @@ class Toolbox:
 
         try:
             async with asyncio.timeout(SAVE_TIMEOUT_SECONDS), self._open_session() as session:
-                await self._save(session, pending, _actor(conversation))
-        except (SlotUnavailable, AppointmentNotActive) as error:
+                saved_as = await self._save(session, pending, conversation)
+                conversation.patient = replace(conversation.patient, id=saved_as.patient_id)
+        except (SlotUnavailable, AppointmentNotActive, PatientAlreadyExists) as error:
             # After an unknown result, this can mean that our own earlier save worked.
-            if pending.result_unknown and await self._was_saved(pending):
+            if pending.result_unknown and await self._was_saved(conversation, pending):
                 return self._complete(conversation, pending)
             conversation.pending = None
             if isinstance(error, SlotUnavailable):
                 return await self._explain_slot_error(
                     conversation, error, pending.doctor_id, pending.start_time
+                )
+            if isinstance(error, PatientAlreadyExists):
+                # Another call just used this number, so this PIN has not been checked against it.
+                return self._ask_for_pin(
+                    conversation, PinStep(pending.phone, pending), "ask_pin_again"
                 )
             raise
         except BookingError:
@@ -540,16 +584,19 @@ class Toolbox:
         except DATABASE_ERRORS:
             # The save may or may not have worked. Look before telling the patient anything.
             pending.result_unknown = True
-            saved = await self._was_saved(pending)
+            saved = await self._was_saved(conversation, pending)
             if not saved:
                 sentence = "result_unknown" if saved is None else "not_saved"
                 return self._report_problem(conversation, pending, sentence)
         return self._complete(conversation, pending)
 
     async def _save(
-        self, session: AsyncSession, pending: PendingAction, by: service.Actor
+        self, session: AsyncSession, pending: PendingAction, conversation: Conversation
     ) -> Appointment:
-        now = self._clock()
+        now, by = self._clock(), _actor(conversation)
+        patient = _verified(conversation, pending.phone)
+        if patient is None:
+            raise AppointmentNotFound
         if pending.kind == ActionKind.BOOK:
             return await service.book_appointment(
                 session,
@@ -559,13 +606,16 @@ class Toolbox:
                 patient_phone=pending.phone,
                 start_time=pending.start_time,
                 by=by,
+                patient=service.NewPatient(patient.new_pin_hash)
+                if patient.id is None
+                else patient.id,
                 now=now,
             )
         if pending.kind == ActionKind.RESCHEDULE:
             return await service.reschedule_appointment(
                 session,
                 appointment_id=pending.appointment_id,
-                patient_phone=pending.phone,
+                owner=patient.id,
                 new_start_time=pending.start_time,
                 by=by,
                 now=now,
@@ -573,23 +623,24 @@ class Toolbox:
         return await service.cancel_appointment(
             session,
             appointment_id=pending.appointment_id,
-            patient_phone=pending.phone,
+            owner=patient.id,
             by=by,
             now=now,
         )
 
-    async def _was_saved(self, pending: PendingAction) -> bool | None:
+    async def _was_saved(self, conversation: Conversation, pending: PendingAction) -> bool | None:
         """Check the database for the change. None means we still cannot tell."""
         try:
             appointment = await self._look_up(
                 lambda session: service.get_appointment(
-                    session, pending.appointment_id, pending.phone
+                    session, pending.appointment_id, conversation.patient.phone
                 )
             )
         except DATABASE_ERRORS:
             return None
         if appointment is None:
             return False
+        conversation.patient = replace(conversation.patient, id=appointment.patient_id)
         if pending.kind == ActionKind.CANCEL:
             return appointment.status == AppointmentStatus.CANCELLED
         return (
@@ -601,6 +652,10 @@ class Toolbox:
         conversation.pending = None
         conversation.found = {}  # These details are now out of date.
         conversation.last_completed = pending.kind
+        if pending.kind == ActionKind.BOOK:
+            conversation.new_bookings.append(
+                SavedBooking(pending.appointment_id, pending.doctor_name, pending.start_time)
+            )
         conversation.completed_at = conversation.patient_messages
         conversation.requested_dates = conversation.offered_dates = frozenset()
         return ToolOutcome(
@@ -622,7 +677,7 @@ class Toolbox:
         pending = conversation.pending
         if pending is None or not pending.result_unknown:
             return None
-        saved = await self._was_saved(pending)
+        saved = await self._was_saved(conversation, pending)
         if saved is None:
             return self._report_problem(conversation, pending, "result_unknown")
         if saved:
@@ -633,7 +688,7 @@ class Toolbox:
     async def _discard(self, conversation: Conversation, _: NoArgs) -> ToolOutcome:
         if blocked := await self._settle_unknown_result(conversation):
             return blocked
-        conversation.pending = None
+        conversation.pending = conversation.pin_step = None
         return ToolOutcome({"status": "discarded", "saved": False})
 
     async def _explain_slot_error(
@@ -677,9 +732,23 @@ def _clinic_time(on_date: date, clock_time: str) -> datetime:
     return datetime.combine(on_date, datetime.strptime(clock_time, "%H:%M").time(), CLINIC_TIMEZONE)
 
 
+def _verified(conversation: Conversation, phone: str) -> Patient | None:
+    """The patient, if the right PIN was given for exactly this number."""
+    patient = conversation.patient
+    return patient if patient and patient.phone == phone else None
+
+
+def _found(conversation: Conversation, number: int) -> FoundAppointment | None:
+    """Only appointments of the patient whose PIN was checked can be changed."""
+    found = conversation.found.get(number)
+    return found if found and _verified(conversation, found.phone) else None
+
+
 def _check_phone(conversation: Conversation, raw_phone: str) -> str:
-    """Accept only a valid number that the patient really sent, not one the model made up."""
+    """Accept only a number that the patient really said, never a made-up one."""
     phone = normalize_phone(raw_phone)
+    if _verified(conversation, phone):
+        return phone
     sent = "".join(
         str(int(char))
         for message in conversation.messages
@@ -708,7 +777,7 @@ def _unknown_appointment_number() -> ToolOutcome:
     return ToolOutcome(
         {
             "error": "unknown_appointment_number",
-            "message": "Ask for the phone number, then call find_appointments.",
+            "message": "Call find_appointments first, and use a number from its result.",
         }
     )
 

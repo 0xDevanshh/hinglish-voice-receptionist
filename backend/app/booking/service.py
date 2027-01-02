@@ -1,4 +1,4 @@
-"""Booking actions, shared by the dashboard API and the chat and voice agent.
+"""Booking actions, shared by the dashboard API and the voice agent.
 
 Each function runs in its own transaction, so pass a session that is not already in one.
 Use a new session for each action: a failed action expires objects loaded before it.
@@ -8,11 +8,13 @@ whether the booking was saved, and trying again could book twice.
 
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, select
+from sqlalchemy import ColumnElement, and_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +26,7 @@ from app.booking.errors import (
     InvalidSlotTime,
     OutsideSchedule,
     PastTime,
+    PatientAlreadyExists,
     SameTime,
     SlotUnavailable,
 )
@@ -37,6 +40,7 @@ from app.models import (
     AppointmentStatus,
     Doctor,
     DoctorSchedule,
+    Patient,
 )
 
 CLINIC_TIMEZONE = ZoneInfo("Asia/Kolkata")
@@ -49,6 +53,19 @@ class Actor:
 
     kind: AppointmentSource
     staff_user_id: int | None = None
+
+
+class StaffAccess(Enum):
+    """Passed in place of a patient ID by logged-in staff, who may change any booking."""
+
+    ALL = "all"
+
+
+@dataclass(frozen=True)
+class NewPatient:
+    """Someone's first booking. They are saved together with it, or not at all."""
+
+    pin_hash: str = field(repr=False)
 
 
 UNKNOWN_ACTOR = Actor(AppointmentSource.UNKNOWN)
@@ -175,9 +192,14 @@ async def book_appointment(
     start_time: datetime,
     appointment_id: uuid.UUID | None = None,
     by: Actor = UNKNOWN_ACTOR,
+    patient: int | NewPatient | None = None,
     now: datetime | None = None,
 ) -> Appointment:
-    """Book a slot. Pass your own new appointment_id to be able to check the result later."""
+    """Book a slot. Pass your own new appointment_id to be able to check the result later.
+
+    `patient` owns the booking: the ID of someone whose PIN was checked, or a NewPatient, who is
+    created with this phone number. Without one, only staff can see the booking.
+    """
     now = now or datetime.now(UTC)
     name = normalize_name(patient_name)
     phone = normalize_phone(patient_phone)
@@ -185,6 +207,8 @@ async def book_appointment(
         async with session.begin():
             doctor = await _get_active_doctor(session, doctor_id)
             start_time = await _validate_start_time(session, doctor_id, start_time, now)
+            if isinstance(patient, NewPatient):
+                patient = await _create_patient(session, phone, patient)
             appointment = Appointment(
                 id=appointment_id or uuid.uuid4(),
                 doctor=doctor,
@@ -193,6 +217,7 @@ async def book_appointment(
                 start_time=start_time,
                 status=AppointmentStatus.BOOKED,
                 source=by.kind,
+                patient_id=patient,
             )
             session.add(appointment)
             _record(session, appointment, AppointmentAction.BOOKED, by, new=start_time)
@@ -202,28 +227,41 @@ async def book_appointment(
     return appointment
 
 
+async def _create_patient(session: AsyncSession, phone: str, patient: NewPatient) -> int:
+    """If two calls do this for one number, the second waits for the first and then fails."""
+    patient_id = await session.scalar(
+        insert(Patient)
+        .values(phone=phone, pin_hash=patient.pin_hash)
+        .on_conflict_do_nothing(index_elements=[Patient.phone])
+        .returning(Patient.id)
+    )
+    if patient_id is None:
+        raise PatientAlreadyExists
+    return patient_id
+
+
 async def get_appointment(
     session: AsyncSession, appointment_id: uuid.UUID, patient_phone: str
 ) -> Appointment | None:
-    phone = normalize_phone(patient_phone)
+    """Look at one booking of the patient with this number, to see whether a save worked."""
     async with session.begin():
         return await session.scalar(
-            select(Appointment).where(
-                Appointment.id == appointment_id, Appointment.patient_phone == phone
-            )
+            select(Appointment)
+            .join(Patient, Patient.id == Appointment.patient_id)
+            .where(Appointment.id == appointment_id, Patient.phone == patient_phone)
         )
 
 
 async def find_upcoming_appointments(
-    session: AsyncSession, patient_phone: str, *, now: datetime | None = None
+    session: AsyncSession, patient_id: int, *, now: datetime | None = None
 ) -> list[Appointment]:
+    """The booked appointments of one patient, whose PIN must have been checked already."""
     now = now or datetime.now(UTC)
-    phone = normalize_phone(patient_phone)
     async with session.begin():
         appointments = await session.scalars(
             select(Appointment)
             .where(
-                Appointment.patient_phone == phone,
+                _owned_by(patient_id),
                 Appointment.status == AppointmentStatus.BOOKED,
                 Appointment.start_time > now,
             )
@@ -236,22 +274,21 @@ async def reschedule_appointment(
     session: AsyncSession,
     *,
     appointment_id: uuid.UUID,
-    patient_phone: str | None,
+    owner: int | StaffAccess,
     new_start_time: datetime,
     by: Actor = UNKNOWN_ACTOR,
     now: datetime | None = None,
 ) -> Appointment:
     """Move a booking to another time with the same doctor.
 
-    Pass None as the phone only for logged-in staff, who do not have to prove it.
+    `owner` is the ID of the patient whose PIN was checked, or StaffAccess.ALL for logged-in staff.
 
     This changes one row in one transaction, so any failure keeps the old booking.
     """
     now = now or datetime.now(UTC)
-    phone = None if patient_phone is None else normalize_phone(patient_phone)
     try:
         async with session.begin():
-            appointment = await _get_active_appointment(session, appointment_id, phone, now)
+            appointment = await _get_active_appointment(session, appointment_id, owner, now)
             if not appointment.doctor.active:
                 raise DoctorInactive
             old_start_time = appointment.start_time
@@ -279,15 +316,14 @@ async def cancel_appointment(
     session: AsyncSession,
     *,
     appointment_id: uuid.UUID,
-    patient_phone: str | None,
+    owner: int | StaffAccess,
     by: Actor = UNKNOWN_ACTOR,
     now: datetime | None = None,
 ) -> Appointment:
-    """Cancel a booking. Pass None as the phone only for logged-in staff."""
+    """Cancel a booking. `owner` works as in reschedule_appointment."""
     now = now or datetime.now(UTC)
-    phone = None if patient_phone is None else normalize_phone(patient_phone)
     async with session.begin():
-        appointment = await _get_active_appointment(session, appointment_id, phone, now)
+        appointment = await _get_active_appointment(session, appointment_id, owner, now)
         appointment.status = AppointmentStatus.CANCELLED
         _record(session, appointment, AppointmentAction.CANCELLED, by, old=appointment.start_time)
     return appointment
@@ -325,12 +361,12 @@ async def _get_active_doctor(session: AsyncSession, doctor_id: int) -> Doctor:
 
 
 async def _get_active_appointment(
-    session: AsyncSession, appointment_id: uuid.UUID, phone: str | None, now: datetime
+    session: AsyncSession, appointment_id: uuid.UUID, owner: int | StaffAccess, now: datetime
 ) -> Appointment:
-    """Find and lock a booking. For patients the phone must match, so an ID is not enough."""
+    """Find and lock a booking. Another patient's booking looks as if it did not exist."""
     query = select(Appointment).where(Appointment.id == appointment_id)
-    if phone is not None:
-        query = query.where(Appointment.patient_phone == phone)
+    if owner is not StaffAccess.ALL:
+        query = query.where(_owned_by(owner))
     appointment = await session.scalar(
         query.with_for_update(of=Appointment).execution_options(populate_existing=True)
     )
@@ -339,6 +375,13 @@ async def _get_active_appointment(
     if appointment.status != AppointmentStatus.BOOKED or appointment.start_time <= now:
         raise AppointmentNotActive
     return appointment
+
+
+def _owned_by(patient_id: int) -> ColumnElement[bool]:
+    # None would become "IS NULL" in SQL, which matches every booking without a patient.
+    if not isinstance(patient_id, int):
+        raise TypeError("A patient ID is needed")
+    return Appointment.patient_id == patient_id
 
 
 async def _get_doctor_and_periods(

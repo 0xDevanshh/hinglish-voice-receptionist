@@ -20,6 +20,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from app.agent.receptionist import Receptionist
 from app.config import Settings
+from app.patients.pins import is_pin
 from app.timing import milliseconds_since
 from app.voice.receptionist import PlaybackTracker, VoiceReceptionist, VoiceTimings
 
@@ -68,6 +69,7 @@ class Call:
         receptionist: Receptionist,
         services: Services,
         timings: VoiceTimings | None = None,
+        caller_ip: str = "unknown",
     ) -> None:
         self._connection = connection
         self._agent = receptionist
@@ -86,7 +88,9 @@ class Call:
                 audio_out_end_silence_secs=0,
             ),
         )
-        self._voice = VoiceReceptionist(receptionist, on_end=self.end, timings=timings)
+        self._voice = VoiceReceptionist(
+            receptionist, on_end=self.end, timings=timings, caller_ip=caller_ip
+        )
         stt, tts = services
         self._worker = PipelineWorker(
             Pipeline(
@@ -117,7 +121,7 @@ class Call:
 
         @transport.event_handler("on_app_message")
         async def message(_: Any, body: Any, *__: Any) -> None:
-            self._read_browser_message(body)
+            await self._read_browser_message(body)
 
         @self._worker.event_handler("on_pipeline_error")
         async def failed(_: Any, frame: ErrorFrame) -> None:
@@ -127,7 +131,7 @@ class Call:
             if frame.processor and not frame.processor.is_usable:
                 await self.end("speech_unavailable")
 
-    def _read_browser_message(self, body: Any) -> None:
+    async def _read_browser_message(self, body: Any) -> None:
         if not isinstance(body, dict):
             return
         if body.get("type") == "end":
@@ -136,6 +140,12 @@ class Call:
             delay = body.get("ms")
             if isinstance(delay, int) and 0 <= delay < 120_000:
                 self._voice.log_browser_delay(delay)
+        elif body.get("type") == "typing":
+            self._voice.patient_is_typing()
+        elif body.get("type") == "pin":
+            digits = body.get("digits")
+            if isinstance(digits, str) and is_pin(digits):
+                await self._voice.pin_typed(digits)
 
     async def end(self, reason: str) -> None:
         """End the call for a reason the patient should see."""
@@ -208,7 +218,7 @@ class CallManager:
     def active(self) -> int:
         return len(self._calls) + self._starting
 
-    async def start(self, sdp: str) -> str:
+    async def start(self, sdp: str, caller_ip: str = "unknown") -> str:
         """Answer a browser's offer. The call then runs on its own."""
         if self.active >= self._max_calls:
             raise TooManyCalls
@@ -218,7 +228,9 @@ class CallManager:
         connection = SmallWebRTCConnection()
         try:
             await connection.initialize(sdp=sdp, type="offer")
-            call = Call(connection, self._receptionist, self._make_services(), self._timings)
+            call = Call(
+                connection, self._receptionist, self._make_services(), self._timings, caller_ip
+            )
             answer = connection.get_answer()
             if answer is None:
                 raise RuntimeError("No WebRTC answer")

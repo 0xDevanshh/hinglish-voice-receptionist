@@ -8,16 +8,18 @@ from types import SimpleNamespace
 import pytest
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import AudioStreamTrack
-from httpx2 import ASGITransport, AsyncClient
+from httpx2 import AsyncClient
 from pipecat.frames.frames import Frame, TTSAudioRawFrame, TTSSpeakFrame, TTSStoppedFrame
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pydantic import SecretStr
 
 from app.agent.receptionist import Receptionist
 from app.main import app
+from app.patients import pins
 from app.voice import api, call
 from app.voice.call import CallManager
 from app.voice.receptionist import VoiceTimings
+from tests.dashboard import make_client
 from tests.fake_llm import FakeLLM
 
 pytestmark = pytest.mark.anyio
@@ -108,7 +110,7 @@ async def line(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SimpleNamespace
 
     monkeypatch.setattr(manager._receptionist, "warm_up", no_warm_up)
     app.dependency_overrides[api.get_call_manager] = lambda: manager
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with make_client() as client:
         yield SimpleNamespace(client=client, manager=manager, services=services)
     await manager.close()
     app.dependency_overrides.clear()
@@ -176,6 +178,45 @@ async def test_stopping_the_server_ends_calls(line: SimpleNamespace) -> None:
     await line.manager.close()
     await until_ended(line)
     await browser.close()
+
+
+async def test_other_websites_cannot_start_a_call(line: SimpleNamespace) -> None:
+    line.client.headers["Origin"] = "https://evil.example"
+    response = await line.client.post("/voice/calls", json={"sdp": "m=audio"})
+
+    assert (response.status_code, response.json()["error"]) == (403, "cross_site_request")
+
+
+async def test_call_needs_the_pin_secret(
+    line: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pins, "is_configured", lambda: False)
+    response = await line.client.post("/voice/calls", json={"sdp": "m=audio"})
+
+    assert (response.status_code, response.json()["error"]) == (503, "voice_not_configured")
+    assert line.services == []
+
+
+async def test_keypad_messages(line: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    typed = []
+
+    async def remember(_: object, digits: str) -> None:
+        typed.append(digits)
+
+    monkeypatch.setattr(call.VoiceReceptionist, "pin_typed", remember)
+    browser = Browser(line.client)
+    await browser.dial()
+    await browser.until_message(type="state", state="speaking")
+    for digits in ("12", "12345", 4241, "४२४१", None, "4241"):
+        browser.channel.send(json.dumps({"type": "pin", "digits": digits}))
+    browser.channel.send('{"type": "typing"}')
+    async with asyncio.timeout(5):
+        while not typed:
+            await asyncio.sleep(0.02)
+
+    assert typed == ["4241"]
+    await browser.close()
+    await until_ended(line)
 
 
 async def test_bad_offer_is_rejected_and_frees_the_line(line: SimpleNamespace) -> None:

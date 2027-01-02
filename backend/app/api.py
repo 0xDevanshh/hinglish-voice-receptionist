@@ -1,7 +1,8 @@
 """HTTP endpoints for the staff dashboard. Every one needs a login.
 
 Phone numbers go in request bodies, never in URLs, because URLs end up in logs and history.
-Patients do not use these endpoints. They book through the chat and voice agent.
+Patients do not use these endpoints. They book by voice, and see their own appointments through
+`app/patients/api.py`.
 """
 
 import logging
@@ -25,9 +26,10 @@ from app.booking.errors import (
     DoctorNotFound,
     SlotUnavailable,
 )
-from app.booking.service import Actor
+from app.booking.service import Actor, StaffAccess
 from app.database import DatabaseNotConfigured, get_read_session, get_session
 from app.models import AppointmentSource, AppointmentStatus, StaffUser
+from app.patients import pins
 from app.staff import reports
 from app.staff.access import CurrentStaff, CurrentUser
 from app.staff.errors import StaffError
@@ -88,6 +90,10 @@ class BookIn(BaseModel):
 
 class RescheduleIn(BaseModel):
     new_start_time: AwareDatetime
+
+
+class NewPinOut(BaseModel):
+    pin: str = Field(repr=False)
 
 
 # Any logged-in user. Viewers see patient details too, but cannot change anything.
@@ -175,7 +181,7 @@ async def reschedule_appointment(
     appointment = await service.reschedule_appointment(
         session,
         appointment_id=appointment_id,
-        patient_phone=None,
+        owner=StaffAccess.ALL,
         new_start_time=body.new_start_time,
         by=_actor(user),
     )
@@ -187,9 +193,15 @@ async def cancel_appointment(
     appointment_id: uuid.UUID, user: CurrentStaff, session: Session
 ) -> AppointmentOut:
     appointment = await service.cancel_appointment(
-        session, appointment_id=appointment_id, patient_phone=None, by=_actor(user)
+        session, appointment_id=appointment_id, owner=StaffAccess.ALL, by=_actor(user)
     )
     return show_appointment(appointment, user)
+
+
+@router.post("/appointments/{appointment_id}/reset-pin")
+async def reset_pin(appointment_id: uuid.UUID, user: CurrentStaff, session: Session) -> NewPinOut:
+    """Give this appointment's patient a new PIN. This is the only time anyone can see it."""
+    return NewPinOut(pin=await pins.reset_pin(session, appointment_id, staff_user_id=user.id))
 
 
 def _actor(user: StaffUser) -> Actor:

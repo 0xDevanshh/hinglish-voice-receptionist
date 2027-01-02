@@ -15,9 +15,12 @@ from tests.dashboard import make_client
 # Patients need these, and the login itself. Everything else needs a login.
 OPEN = {
     ("get", "/health"),
+    ("get", "/public/doctors"),
     ("post", "/voice/calls"),
     ("post", "/auth/login"),
     ("post", "/auth/logout"),
+    ("post", "/patient/auth/login"),
+    ("post", "/patient/auth/logout"),
 }
 
 
@@ -78,7 +81,10 @@ def test_weak_passwords_are_refused(password: str) -> None:
     assert password not in str(problem.value)
 
 
-@pytest.mark.parametrize("command", [["create", "--role", "staff"], ["reset-password"]])
+@pytest.mark.parametrize(
+    "command",
+    [["create", "--role", "staff"], ["reset-password"]],
+)
 def test_commands_refuse_a_password_that_is_not_typed(command: list[str]) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "app.staff.users", *command],

@@ -1,4 +1,4 @@
-"""What the receptionist remembers during one chat or call."""
+"""What the receptionist remembers during one conversation."""
 
 import uuid
 from dataclasses import dataclass, field
@@ -16,8 +16,17 @@ class ActionKind(StrEnum):
 
 
 @dataclass(frozen=True)
+class Patient:
+    """Someone who gave the right PIN for this number in this conversation. Set only by code."""
+
+    phone: str = field(repr=False)
+    id: int | None = None  # None until a new patient's first booking is saved
+    new_pin_hash: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
 class FoundAppointment:
-    """An appointment that a phone lookup returned in this conversation."""
+    """One of the patient's own appointments, looked up in this conversation."""
 
     id: uuid.UUID
     phone: str
@@ -48,6 +57,29 @@ class PendingAction:
     result_unknown: bool = False
 
 
+@dataclass
+class PinStep:
+    """We are waiting for the PIN of this number. Nothing is booked or shown before it is right."""
+
+    phone: str = field(repr=False)
+    booking: PendingAction | None = None  # To read back afterwards. None when looking one up.
+    kept: str = field(default="", repr=False)  # Digits so far, such as "42" or "42 double"
+    checking: bool = False  # All 4 are on the screen, and the patient must say if they are right
+
+    @property
+    def digits(self) -> str:
+        return "".join(char for char in self.kept if char.isdecimal())
+
+
+@dataclass(frozen=True)
+class SavedBooking:
+    """A new booking that is in the database."""
+
+    id: uuid.UUID
+    doctor_name: str
+    start_time: datetime
+
+
 @dataclass(frozen=True)
 class Reply:
     """Something to tell the patient. It only joins the history once they have heard it."""
@@ -62,11 +94,17 @@ class Reply:
 
 @dataclass
 class Conversation:
+    # Every tool is limited to this patient. None until a PIN was right.
+    patient: Patient | None = None
+    pin_step: PinStep | None = None
+    caller_ip: str = "unknown"  # For limiting wrong PINs
     messages: list[Message] = field(default_factory=list)
     patient_messages: int = 0
     language: Language = Language.HINGLISH
     found: dict[int, FoundAppointment] = field(default_factory=dict)
     pending: PendingAction | None = None
+    # Filled only after a save has worked. Whoever shows them to the patient empties the list.
+    new_bookings: list[SavedBooking] = field(default_factory=list)
     last_completed: ActionKind | None = None
     # The patient message number of the last save, or of a repeated "confirm" right after it.
     completed_at: int = -1
